@@ -141,12 +141,17 @@ async function getAdminBookings(req, res) {
     page: rawPage,
     limit: rawLimit,
     q,
-    status,
-    category,
+    status: rawStatus,
+    category: rawCategory,
     area,
-    from,
-    to,
+    from: rawFrom,
+    to: rawTo,
   } = req.query
+
+  const status = typeof rawStatus === "string" && rawStatus.trim() === "" ? undefined : rawStatus
+  const category = typeof rawCategory === "string" && rawCategory.trim() === "" ? undefined : rawCategory
+  const from = typeof rawFrom === "string" && rawFrom.trim() === "" ? undefined : rawFrom
+  const to = typeof rawTo === "string" && rawTo.trim() === "" ? undefined : rawTo
 
   const page = parsePositiveInteger(rawPage, 1)
   const requestedLimit = parsePositiveInteger(rawLimit, 20)
@@ -164,8 +169,12 @@ async function getAdminBookings(req, res) {
     return res.status(400).json({ message: "Invalid booking search parameters." })
   }
 
-  const fromDate = from === undefined ? null : new Date(from)
-  const toDate = to === undefined ? null : new Date(to)
+  const trimmedFrom = from === undefined ? null : from.trim()
+  const trimmedTo = to === undefined ? null : to.trim()
+  const fromDate = trimmedFrom === null ? null : new Date(trimmedFrom)
+  const toDate = trimmedTo === null
+    ? null
+    : new Date(/^\d{4}-\d{2}-\d{2}$/.test(trimmedTo) ? `${trimmedTo}T23:59:59.999Z` : trimmedTo)
   if (
     (fromDate && Number.isNaN(fromDate.getTime())) ||
     (toDate && Number.isNaN(toDate.getTime())) ||
@@ -212,6 +221,7 @@ async function getAdminBookings(req, res) {
           email: booking.customer?.email ?? null,
         },
         provider: booking.provider?.username ?? null,
+        scheduledAt: booking.scheduledAt ?? null,
         createdAt: booking.createdAt ?? null,
       })),
       total,

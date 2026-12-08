@@ -22,7 +22,7 @@ function BookingTableSkeleton() {
     <tbody aria-hidden="true">
       {[0, 1, 2, 3].map((row) => (
         <tr className="admin-user-row" key={row}>
-          {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((cell) => (
+          {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((cell) => (
             <td key={cell}>
               <span className="dashboard-skeleton admin-table-skeleton" />
             </td>
@@ -40,10 +40,11 @@ function AdminBookings() {
   const [page, setPage] = useState(1)
   const [search, setSearch] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
+  const [areaInput, setAreaInput] = useState('')
+  const [debouncedArea, setDebouncedArea] = useState('')
   const [filters, setFilters] = useState({
     status: '',
     category: '',
-    area: '',
     from: '',
     to: '',
   })
@@ -52,9 +53,28 @@ function AdminBookings() {
   const [refresh, setRefresh] = useState(0)
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 300)
+    const nextSearch = search.trim()
+    if (nextSearch === debouncedSearch) return undefined
+    const timer = window.setTimeout(() => {
+      setLoading(true)
+      setError('')
+      setPage(1)
+      setDebouncedSearch(nextSearch)
+    }, 300)
     return () => window.clearTimeout(timer)
-  }, [search])
+  }, [search, debouncedSearch])
+
+  useEffect(() => {
+    const nextArea = areaInput.trim()
+    if (nextArea === debouncedArea) return undefined
+    const timer = window.setTimeout(() => {
+      setLoading(true)
+      setError('')
+      setPage(1)
+      setDebouncedArea(nextArea)
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [areaInput, debouncedArea])
 
   useEffect(() => {
     let active = true
@@ -65,7 +85,7 @@ function AdminBookings() {
     }
     if (filters.status) params.status = filters.status
     if (filters.category) params.category = filters.category
-    if (filters.area.trim()) params.area = filters.area.trim()
+    if (debouncedArea) params.area = debouncedArea
     if (filters.from) params.from = toDateTimeBoundary(filters.from)
     if (filters.to) params.to = toDateTimeBoundary(filters.to, true)
 
@@ -89,10 +109,21 @@ function AdminBookings() {
     return () => {
       active = false
     }
-  }, [debouncedSearch, filters, page, refresh])
+  }, [debouncedSearch, debouncedArea, filters, page, refresh])
 
   const updateFilter = (key, value) => {
     setFilters((current) => ({ ...current, [key]: value }))
+    setPage(1)
+    setLoading(true)
+    setError('')
+  }
+
+  const clearFilters = () => {
+    setSearch('')
+    setDebouncedSearch('')
+    setAreaInput('')
+    setDebouncedArea('')
+    setFilters({ status: '', category: '', from: '', to: '' })
     setPage(1)
     setLoading(true)
     setError('')
@@ -105,7 +136,7 @@ function AdminBookings() {
     search.trim() ||
     filters.status ||
     filters.category ||
-    filters.area.trim() ||
+    areaInput.trim() ||
     filters.from ||
     filters.to
   )
@@ -131,12 +162,7 @@ function AdminBookings() {
               type="search"
               value={search}
               placeholder="Tracking number"
-              onChange={(event) => {
-                setSearch(event.target.value)
-                setPage(1)
-                setLoading(true)
-                setError('')
-              }}
+              onChange={(event) => setSearch(event.target.value)}
             />
           </label>
 
@@ -172,9 +198,9 @@ function AdminBookings() {
             <span className="sr-only">Filter bookings by area</span>
             <input
               type="search"
-              value={filters.area}
+              value={areaInput}
               placeholder="Area"
-              onChange={(event) => updateFilter('area', event.target.value)}
+              onChange={(event) => setAreaInput(event.target.value)}
             />
           </label>
 
@@ -197,6 +223,16 @@ function AdminBookings() {
               onChange={(event) => updateFilter('to', event.target.value)}
             />
           </label>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              className="admin-button admin-button-secondary"
+              onClick={clearFilters}
+            >
+              Clear filters
+            </button>
+          )}
 
           <span className="admin-total-count">
             {total} {total === 1 ? 'booking' : 'bookings'}
@@ -226,13 +262,14 @@ function AdminBookings() {
             <thead>
               <tr>
                 <th scope="col">Tracking</th>
+                <th scope="col">Customer</th>
                 <th scope="col">Service</th>
                 <th scope="col">Category</th>
                 <th scope="col">Area</th>
                 <th scope="col">Status</th>
-                <th scope="col">Price</th>
+                <th scope="col">Scheduled</th>
+                <th scope="col">Amount</th>
                 <th scope="col">Payment</th>
-                <th scope="col">Customer</th>
                 <th scope="col">Provider</th>
                 <th scope="col">Created</th>
               </tr>
@@ -242,7 +279,7 @@ function AdminBookings() {
             ) : error ? (
               <tbody>
                 <tr>
-                  <td className="admin-empty-cell" colSpan={10}>
+                  <td className="admin-empty-cell" colSpan={11}>
                     <div className="admin-empty-state">
                       <strong>Unable to load bookings</strong>
                       <span>Use the retry control above to try again.</span>
@@ -255,6 +292,12 @@ function AdminBookings() {
                 {bookings.map((booking) => (
                   <tr className="admin-user-row" key={booking.trackingNumber}>
                     <td data-label="Tracking"><strong>{booking.trackingNumber}</strong></td>
+                    <td data-label="Customer">
+                      <div className="flex min-w-0 flex-col gap-1">
+                        <strong>{booking.customer?.name || '—'}</strong>
+                        <span className="admin-user-email">{booking.customer?.email || '—'}</span>
+                      </div>
+                    </td>
                     <td data-label="Service">{booking.service || '—'}</td>
                     <td data-label="Category">{booking.category || '—'}</td>
                     <td data-label="Area">{booking.area || '—'}</td>
@@ -263,17 +306,16 @@ function AdminBookings() {
                         {booking.status}
                       </span>
                     </td>
-                    <td data-label="Price">{formatCurrency(booking.price)}</td>
+                    <td data-label="Scheduled">
+                      <time dateTime={booking.scheduledAt || undefined}>
+                        {formatDateTime(booking.scheduledAt)}
+                      </time>
+                    </td>
+                    <td data-label="Amount">{formatCurrency(booking.price)}</td>
                     <td data-label="Payment">
                       <span className="dashboard-role-badge" style={getStatusToneStyle(booking.paymentStatus)}>
                         {booking.paymentStatus || 'unpaid'}
                       </span>
-                    </td>
-                    <td data-label="Customer">
-                      <div className="flex min-w-0 flex-col gap-1">
-                        <strong>{booking.customer?.name || '—'}</strong>
-                        <span className="admin-user-email">{booking.customer?.email || '—'}</span>
-                      </div>
                     </td>
                     <td data-label="Provider">{booking.provider || '—'}</td>
                     <td data-label="Created">
@@ -287,7 +329,7 @@ function AdminBookings() {
             ) : (
               <tbody>
                 <tr>
-                  <td className="admin-empty-cell" colSpan={10}>
+                  <td className="admin-empty-cell" colSpan={11}>
                     <div className="admin-empty-state">
                       <strong>{hasActiveFilters ? 'No matching bookings' : 'No bookings yet'}</strong>
                       <span>

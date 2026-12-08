@@ -1,0 +1,9 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Dependencies and build outputs
+node_modules/
+dist/
+package-lock.json

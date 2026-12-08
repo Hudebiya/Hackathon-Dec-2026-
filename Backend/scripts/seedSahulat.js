@@ -115,28 +115,46 @@ async function seedSahulatServices() {
   return results
 }
 
+const REQUIRED_SEED_PASSWORDS = Object.freeze([
+  "SEED_CUSTOMER_PASSWORD",
+  "SEED_PROVIDER_PASSWORD",
+  "SEED_ADMIN_PASSWORD",
+])
+
+function getMissingSeedVariables({ includeMongoUri = false } = {}) {
+  const required = includeMongoUri
+    ? ["MONGODB_URI", ...REQUIRED_SEED_PASSWORDS]
+    : [...REQUIRED_SEED_PASSWORDS]
+  return required.filter((name) => !process.env[name]?.trim())
+}
+
 /**
  * Seed Sahulat services and one account per role (customer, verified provider, admin).
  */
 async function seedSahulat() {
+  const missingPasswords = getMissingSeedVariables()
+  if (missingPasswords.length) {
+    throw new Error(`Missing required environment variables: ${missingPasswords.join(", ")}`)
+  }
+
   const services = await seedSahulatServices()
 
   const customerSeed = {
     username: (process.env.SEED_CUSTOMER_NAME || "Sahulat Customer").trim(),
     email: (process.env.SEED_CUSTOMER_EMAIL || "customer@sahulat.local").trim(),
-    password: process.env.SEED_CUSTOMER_PASSWORD || "Customer123!",
+    password: process.env.SEED_CUSTOMER_PASSWORD,
     role: "customer",
   }
   const providerSeed = {
     username: (process.env.SEED_PROVIDER_NAME || "Sahulat Provider").trim(),
     email: (process.env.SEED_PROVIDER_EMAIL || "provider@sahulat.local").trim(),
-    password: process.env.SEED_PROVIDER_PASSWORD || "Provider123!",
+    password: process.env.SEED_PROVIDER_PASSWORD,
     role: "provider",
   }
   const adminSeed = {
     username: (process.env.SEED_ADMIN_NAME || "Sahulat Admin").trim(),
     email: (process.env.SEED_ADMIN_EMAIL || "admin@sahulat.local").trim(),
-    password: process.env.SEED_ADMIN_PASSWORD || "Admin123!",
+    password: process.env.SEED_ADMIN_PASSWORD,
     role: "admin",
   }
 
@@ -175,8 +193,9 @@ const isDirectExecution = process.argv[1] &&
   pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
 
 if (isDirectExecution) {
-  if (!process.env.MONGODB_URI?.trim()) {
-    console.error("Missing required environment variable: MONGODB_URI")
+  const missingVariables = getMissingSeedVariables({ includeMongoUri: true })
+  if (missingVariables.length) {
+    console.error(`Missing required environment variables: ${missingVariables.join(", ")}`)
     process.exitCode = 1
   } else {
     try {

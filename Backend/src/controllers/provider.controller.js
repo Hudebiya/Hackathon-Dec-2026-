@@ -2,6 +2,8 @@ import mongoose from "mongoose"
 import ProviderProfile, { PROVIDER_STATUSES } from "../models/ProviderProfile.model.js"
 import { SERVICE_CATEGORIES } from "../models/Service.model.js"
 import uploadFile from "../../services/storage.service.js"
+import { extractId } from "../middlewares/rbac.middleware.js"
+import { createAndEmitNotification } from "../services/notification.service.js"
 
 const MIME_TO_EXT = Object.freeze({
   "application/pdf": "pdf",
@@ -235,6 +237,20 @@ async function verifyProvider(req, res) {
     await profile.populate("user", "username email avatar phone location")
     await profile.populate("reviewedBy", "username email")
 
+    const providerUserId = extractId(profile.user)
+    if (providerUserId) {
+      try {
+        await createAndEmitNotification({
+          userId: providerUserId,
+          type: "provider:verified",
+          title: "Provider profile verified",
+          message: "Your provider profile has been verified.",
+        })
+      } catch (notifyError) {
+        console.error("Failed to send provider verification notification:", notifyError?.message || notifyError)
+      }
+    }
+
     return res.status(200).json({
       message: "Provider verified.",
       provider: toProviderResponse(profile),
@@ -269,6 +285,22 @@ async function rejectProvider(req, res) {
     await profile.save()
     await profile.populate("user", "username email avatar phone location")
     await profile.populate("reviewedBy", "username email")
+
+    const providerUserId = extractId(profile.user)
+    if (providerUserId) {
+      try {
+        await createAndEmitNotification({
+          userId: providerUserId,
+          type: "provider:rejected",
+          title: "Provider profile rejected",
+          message: profile.rejectReason
+            ? `Your provider profile was rejected: ${profile.rejectReason}`
+            : "Your provider profile was rejected.",
+        })
+      } catch (notifyError) {
+        console.error("Failed to send provider rejection notification:", notifyError?.message || notifyError)
+      }
+    }
 
     return res.status(200).json({
       message: "Provider rejected.",

@@ -8,6 +8,7 @@ import Payment from "../src/models/Payment.model.js"
 import ProviderProfile from "../src/models/ProviderProfile.model.js"
 import userModel from "../src/models/users.model.js"
 import { markNotificationRead } from "../src/controllers/notification.controller.js"
+import { rejectProvider, verifyProvider } from "../src/controllers/provider.controller.js"
 import { getBookingReceipt, payBooking, topupWallet } from "../src/controllers/wallet.controller.js"
 import { notifyBookingCreated, notifyBookingStatusChanged } from "../src/services/notification.service.js"
 import { safeEmitToUser, setIOForTest, socketAuthMiddleware } from "../src/socket/index.js"
@@ -301,4 +302,79 @@ test("notifications enforce owner-only read and Socket.IO authenticates JWT and 
   assert.ok(emitted.some((e) => e.room === "user:cust-1" && e.event === "booking:status"))
   assert.ok(emitted.some((e) => e.room === "user:prov-1" && e.event === "booking:status"))
   assert.ok(emitted.some((e) => e.room === "user:cust-1" && e.event === "notification:new"))
+})
+
+test("verifyProvider and rejectProvider store notifications and emit notification:new", async () => {
+  const profileId = "64b000000000000000000901"
+  const providerUserId = "64b000000000000000000911"
+  const adminUserId = "64b000000000000000000921"
+  const createdNotifications = []
+  const emitted = []
+
+  setIOForTest({
+    to(room) {
+      return {
+        emit(event, payload) {
+          emitted.push({ room, event, payload })
+        },
+      }
+    },
+  })
+
+  stubMethod(Notification, "create", async (payload) => {
+    const doc = {
+      _id: { toString: () => `64b00000000000000000095${createdNotifications.length}` },
+      ...payload,
+      createdAt: new Date("2026-12-08T12:00:00.000Z"),
+    }
+    createdNotifications.push(doc)
+    return doc
+  })
+
+  const makeProfile = () => ({
+    _id: { toString: () => profileId },
+    user: { _id: { toString: () => providerUserId }, username: "Sana", email: "sana@test.local" },
+    categories: ["home"],
+    areas: ["Gulberg"],
+    bio: "Experienced technician",
+    documents: [],
+    status: "pending",
+    rejectReason: "",
+    reviewedBy: null,
+    reviewedAt: null,
+    async save() { return this },
+    async populate() { return this },
+  })
+
+  stubMethod(ProviderProfile, "findById", async () => makeProfile())
+
+  const verifyRes = createResponse()
+  await verifyProvider({ params: { id: profileId }, user: { id: adminUserId, role: "admin" } }, verifyRes)
+  assert.equal(verifyRes.statusCode, 200)
+  assert.equal(verifyRes.body.provider.status, "verified")
+
+  const rejectRes = createResponse()
+  await rejectProvider({
+    params: { id: profileId },
+    user: { id: adminUserId, role: "admin" },
+    body: { reason: "ID scan is blurry" },
+  }, rejectRes)
+  assert.equal(rejectRes.statusCode, 200)
+  assert.equal(rejectRes.body.provider.status, "rejected")
+
+  assert.equal(createdNotifications.length, 2)
+  assert.equal(createdNotifications[0].user, providerUserId)
+  assert.equal(createdNotifications[0].type, "provider:verified")
+  assert.equal(createdNotifications[0].message, "Your provider profile has been verified.")
+  assert.equal(createdNotifications[1].user, providerUserId)
+  assert.equal(createdNotifications[1].type, "provider:rejected")
+  assert.equal(createdNotifications[1].message, "Your provider profile was rejected: ID scan is blurry")
+
+  assert.equal(emitted.length, 2)
+  assert.equal(emitted[0].room, `user:${providerUserId}`)
+  assert.equal(emitted[0].event, "notification:new")
+  assert.equal(emitted[0].payload.notification.message, "Your provider profile has been verified.")
+  assert.equal(emitted[1].room, `user:${providerUserId}`)
+  assert.equal(emitted[1].event, "notification:new")
+  assert.equal(emitted[1].payload.notification.message, "Your provider profile was rejected: ID scan is blurry")
 })

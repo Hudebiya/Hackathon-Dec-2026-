@@ -111,6 +111,7 @@ test("admin stats count users by role and only recent registrations", async () =
 })
 
 test("admin booking listing filters, caps page size, and returns the admin row shape", async () => {
+  const scheduledAt = new Date("2026-03-11T09:30:00.000Z")
   const createdAt = new Date("2026-03-10T12:00:00.000Z")
   let filter
   let requestedSkip
@@ -126,6 +127,7 @@ test("admin booking listing filters, caps page size, and returns the admin row s
     paymentStatus: "paid",
     customer: { username: "Alice", email: "alice@example.test" },
     provider: { username: "Bilal" },
+    scheduledAt,
     createdAt,
   }
   stubModelMethod(Booking, "find", (query) => {
@@ -175,12 +177,57 @@ test("admin booking listing filters, caps page size, and returns the admin row s
       paymentStatus: "paid",
       customer: { name: "Alice", email: "alice@example.test" },
       provider: "Bilal",
+      scheduledAt,
       createdAt,
     }],
     total: 51,
     page: 2,
     pages: 2,
   })
+})
+
+test("admin booking listing supports date-only bounds, empty optional filters, and scheduledAt null fallback", async () => {
+  let filter
+  stubModelMethod(Booking, "find", (query) => {
+    filter = query
+    return {
+      populate() { return this },
+      sort() { return this },
+      skip() { return this },
+      limit() {
+        return Promise.resolve([{
+          trackingNumber: "SH-2026-0009",
+          service: null,
+          category: "health",
+          area: "Karachi",
+          status: "Requested",
+          price: 1800,
+          paymentStatus: "unpaid",
+          customer: null,
+          provider: null,
+        }])
+      },
+    }
+  })
+  stubModelMethod(Booking, "countDocuments", async () => 1)
+
+  const response = createResponse()
+  await getAdminBookings({
+    query: {
+      status: "",
+      category: "",
+      from: "2026-03-01",
+      to: "2026-03-31",
+    },
+  }, response)
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(filter.status, undefined)
+  assert.equal(filter.category, undefined)
+  assert.equal(filter.createdAt.$gte.toISOString(), "2026-03-01T00:00:00.000Z")
+  assert.equal(filter.createdAt.$lte.toISOString(), "2026-03-31T23:59:59.999Z")
+  assert.equal(response.body.bookings[0].scheduledAt, null)
+  assert.equal(response.body.bookings[0].createdAt, null)
 })
 
 test("admin booking listing rejects invalid filters and date ranges", async () => {
