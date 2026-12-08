@@ -1,0 +1,304 @@
+import assert from "node:assert/strict"
+import { afterEach, test } from "node:test"
+import jwt from "jsonwebtoken"
+import Booking from "../src/models/Booking.model.js"
+import Counter from "../src/models/Counter.model.js"
+import Notification from "../src/models/Notification.model.js"
+import Payment from "../src/models/Payment.model.js"
+import ProviderProfile from "../src/models/ProviderProfile.model.js"
+import userModel from "../src/models/users.model.js"
+import { markNotificationRead } from "../src/controllers/notification.controller.js"
+import { getBookingReceipt, payBooking, topupWallet } from "../src/controllers/wallet.controller.js"
+import { notifyBookingCreated, notifyBookingStatusChanged } from "../src/services/notification.service.js"
+import { safeEmitToUser, setIOForTest, socketAuthMiddleware } from "../src/socket/index.js"
+
+const stubs = []
+
+function stubMethod(target, methodName, implementation) {
+  stubs.push({ target, methodName, original: target[methodName] })
+  target[methodName] = implementation
+}
+
+function createResponse() {
+  return {
+    statusCode: null,
+    body: null,
+    status(code) {
+      this.statusCode = code
+      return this
+    },
+    json(body) {
+      this.body = body
+      return this
+    },
+  }
+}
+
+afterEach(() => {
+  setIOForTest(null)
+  while (stubs.length) {
+    const { target, methodName, original } = stubs.pop()
+    target[methodName] = original
+  }
+})
+
+test("payBooking is idempotent: retrying with the same Idempotency-Key charges only once", async () => {
+  const bookingId = "64b000000000000000000501"
+  const customerId = "64b000000000000000000511"
+  const key = "idem-pay-001"
+  let walletBalance = 5000
+  let debitCalls = 0
+  let paymentCreateCalls = 0
+  let storedPayment = null
+  const bookingDoc = {
+    _id: { toString: () => bookingId },
+    trackingNumber: "SH-2026-0001",
+    customer: customerId,
+    provider: null,
+    status: "Requested",
+    price: 1500,
+    paymentStatus: "unpaid",
+  }
+
+  stubMethod(Counter, "findOneAndUpdate", async () => ({ key: "payment:2026", seq: 1 }))
+  stubMethod(Payment, "findOne", async ({ customer, idempotencyKey }) => {
+    if (storedPayment && storedPayment.customer === customer && storedPayment.idempotencyKey === idempotencyKey) {
+      return storedPayment
+    }
+    return null
+  })
+  stubMethod(Booking, "findById", async () => bookingDoc)
+  stubMethod(Payment, "create", async (payload) => {
+    paymentCreateCalls += 1
+    storedPayment = {
+      _id: { toString: () => "64b000000000000000000601" },
+      ...payload,
+      createdAt: new Date("2026-12-06T07:00:00.000Z"),
+      async save() { return this },
+    }
+    return storedPayment
+  })
+  stubMethod(userModel, "findOneAndUpdate", async () => {
+    debitCalls += 1
+    walletBalance -= 1500
+    return { _id: customerId, walletBalance }
+  })
+  stubMethod(userModel, "findById", () => ({
+    select: async () => ({ _id: customerId, walletBalance }),
+  }))
+  stubMethod(Booking, "findOneAndUpdate", async () => {
+    bookingDoc.paymentStatus = "paid"
+    return bookingDoc
+  })
+  stubMethod(Notification, "create", async (payload) => ({
+    _id: { toString: () => "64b000000000000000000701" },
+    ...payload,
+    createdAt: new Date(),
+  }))
+
+  const req = {
+    params: { id: bookingId },
+    user: { id: customerId, role: "customer" },
+    get: (header) => (header.toLowerCase() === "idempotency-key" ? key : undefined),
+  }
+
+  const firstRes = createResponse()
+  await payBooking(req, firstRes)
+  assert.equal(firstRes.statusCode, 200)
+  assert.equal(debitCalls, 1)
+  assert.equal(paymentCreateCalls, 1)
+  assert.equal(walletBalance, 3500)
+  assert.equal(firstRes.body.payment.receiptNumber, "RCP-2026-0001")
+  assert.equal(firstRes.body.booking.paymentStatus, "paid")
+
+  const secondRes = createResponse()
+  await payBooking(req, secondRes)
+  assert.equal(secondRes.statusCode, 200)
+  assert.equal(debitCalls, 1)
+  assert.equal(paymentCreateCalls, 1)
+  assert.equal(walletBalance, 3500)
+  assert.deepEqual(secondRes.body, firstRes.body)
+})
+
+test("payBooking returns 402 and marks payment failed on insufficient balance, and rejects cancelled/paid bookings", async () => {
+  const bookingId = "64b000000000000000000502"
+  const customerId = "64b000000000000000000512"
+  let createdPayment = null
+
+  stubMethod(Counter, "findOneAndUpdate", async () => ({ key: "payment:2026", seq: 2 }))
+  stubMethod(Payment, "findOne", async () => null)
+  stubMethod(Booking, "findById", async () => ({
+    _id: { toString: () => bookingId },
+    trackingNumber: "SH-2026-0002",
+    customer: customerId,
+    status: "Requested",
+    price: 2000,
+    paymentStatus: "unpaid",
+  }))
+  stubMethod(Payment, "create", async (payload) => {
+    createdPayment = {
+      _id: { toString: () => "64b000000000000000000602" },
+      ...payload,
+      createdAt: new Date(),
+      async save() { return this },
+    }
+    return createdPayment
+  })
+  stubMethod(userModel, "findOneAndUpdate", async () => null)
+
+  const failRes = createResponse()
+  await payBooking({
+    params: { id: bookingId },
+    user: { id: customerId, role: "customer" },
+    get: () => "idem-low-balance",
+  }, failRes)
+  assert.equal(failRes.statusCode, 402)
+  assert.equal(createdPayment.status, "failed")
+
+  stubMethod(Booking, "findById", async () => ({
+    _id: { toString: () => bookingId },
+    customer: customerId,
+    status: "Cancelled",
+    price: 2000,
+    paymentStatus: "unpaid",
+  }))
+  const cancelledRes = createResponse()
+  await payBooking({
+    params: { id: bookingId },
+    user: { id: customerId, role: "customer" },
+    get: () => "idem-cancelled",
+  }, cancelledRes)
+  assert.equal(cancelledRes.statusCode, 400)
+
+  stubMethod(Booking, "findById", async () => ({
+    _id: { toString: () => bookingId },
+    customer: customerId,
+    status: "Accepted",
+    price: 2000,
+    paymentStatus: "paid",
+  }))
+  const paidRes = createResponse()
+  await payBooking({
+    params: { id: bookingId },
+    user: { id: customerId, role: "customer" },
+    get: () => "idem-already-paid",
+  }, paidRes)
+  assert.equal(paidRes.statusCode, 409)
+})
+
+test("topupWallet enforces cap and labels simulated response, and receipt checks ownership", async () => {
+  const capRes = createResponse()
+  await topupWallet({ user: { id: "u1" }, body: { amount: 100000 } }, capRes)
+  assert.equal(capRes.statusCode, 400)
+
+  stubMethod(userModel, "findByIdAndUpdate", async () => ({ walletBalance: 2500 }))
+  const okRes = createResponse()
+  await topupWallet({ user: { id: "u1" }, body: { amount: 2500 } }, okRes)
+  assert.equal(okRes.statusCode, 200)
+  assert.equal(okRes.body.simulated, true)
+  assert.equal(okRes.body.walletBalance, 2500)
+
+  const bookingId = "64b000000000000000000503"
+  stubMethod(Booking, "findById", () => ({
+    populate() { return this },
+    then(resolve, reject) {
+      return Promise.resolve({
+        _id: { toString: () => bookingId },
+        trackingNumber: "SH-2026-0003",
+        customer: { _id: { toString: () => "owner-1" }, username: "Owner", email: "o@test.local" },
+        service: { _id: { toString: () => "srv-1" }, name: "Plumbing", category: "home" },
+        paymentStatus: "paid",
+      }).then(resolve, reject)
+    },
+  }))
+
+  const forbiddenReceiptRes = createResponse()
+  await getBookingReceipt({ params: { id: bookingId }, user: { id: "other-2", role: "customer" } }, forbiddenReceiptRes)
+  assert.equal(forbiddenReceiptRes.statusCode, 403)
+})
+
+test("notifications enforce owner-only read and Socket.IO authenticates JWT and safely no-ops when uninitialized", async () => {
+  const notifId = "64b000000000000000000801"
+  stubMethod(Notification, "findById", async () => ({
+    _id: { toString: () => notifId },
+    user: "owner-1",
+    read: false,
+    async save() { return this },
+  }))
+
+  const denyNotifRes = createResponse()
+  await markNotificationRead({ params: { id: notifId }, user: { id: "stranger-2" } }, denyNotifRes)
+  assert.equal(denyNotifRes.statusCode, 403)
+
+  const prevSecret = process.env.JWT_SECRET_KEY
+  process.env.JWT_SECRET_KEY = "socket-test-secret"
+  try {
+    let authErr = null
+    socketAuthMiddleware({ handshake: { auth: {}, headers: {} } }, (err) => { authErr = err })
+    assert.equal(authErr?.message, "Unauthorized")
+
+    let okErr = null
+    const validToken = jwt.sign({ id: "prov-1", role: "provider" }, "socket-test-secret")
+    const socket = { handshake: { auth: { token: validToken }, headers: {} } }
+    socketAuthMiddleware(socket, (err) => { okErr = err })
+    assert.equal(okErr, undefined)
+    assert.equal(socket.user.id, "prov-1")
+  } finally {
+    if (prevSecret === undefined) delete process.env.JWT_SECRET_KEY
+    else process.env.JWT_SECRET_KEY = prevSecret
+  }
+
+  assert.equal(safeEmitToUser("prov-1", "booking:new", {}), false)
+
+  const emitted = []
+  setIOForTest({
+    to(room) {
+      return {
+        emit(event, payload) {
+          emitted.push({ room, event, payload })
+        },
+      }
+    },
+  })
+
+  stubMethod(ProviderProfile, "find", () => ({
+    select: async () => [{ user: "prov-1" }],
+  }))
+  stubMethod(Notification, "create", async (payload) => ({
+    _id: { toString: () => "64b000000000000000000802" },
+    ...payload,
+    createdAt: new Date(),
+  }))
+
+  await notifyBookingCreated({
+    booking: {
+      id: "b1",
+      trackingNumber: "SH-2026-0008",
+      customer: "cust-1",
+      category: "home",
+      area: "Gulberg",
+      status: "Requested",
+      price: 1500,
+    },
+    serviceName: "Plumbing Repair",
+  })
+
+  await notifyBookingStatusChanged({
+    booking: {
+      id: "b1",
+      trackingNumber: "SH-2026-0008",
+      customer: "cust-1",
+      provider: "prov-1",
+      status: "Accepted",
+    },
+    previousStatus: "Requested",
+    nextStatus: "Accepted",
+    actorRole: "provider",
+  })
+
+  assert.ok(emitted.some((e) => e.room === "user:prov-1" && e.event === "booking:new"))
+  assert.ok(emitted.some((e) => e.room === "user:prov-1" && e.event === "notification:new"))
+  assert.ok(emitted.some((e) => e.room === "user:cust-1" && e.event === "booking:status"))
+  assert.ok(emitted.some((e) => e.room === "user:prov-1" && e.event === "booking:status"))
+  assert.ok(emitted.some((e) => e.room === "user:cust-1" && e.event === "notification:new"))
+})
