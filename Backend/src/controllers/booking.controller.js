@@ -7,6 +7,7 @@ import Service, { SERVICE_CATEGORIES } from "../models/Service.model.js"
 import { canAccessBooking, normalizeRole } from "../middlewares/rbac.middleware.js"
 import { notifyBookingCreated, notifyBookingStatusChanged } from "../services/notification.service.js"
 import { evaluateBookingTransition } from "../utils/booking.transitions.js"
+import { HttpError, isTransactionUnsupportedError, runInTransaction } from "../utils/transaction.js"
 
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -292,63 +293,70 @@ async function updateBookingStatus(req, res) {
   }
 
   try {
-    const booking = await Booking.findById(id)
-    if (!booking) {
-      return res.status(404).json({ message: "Booking not found." })
-    }
-
     const role = normalizeRole(req.user.role)
-    const providerProfile = role === "provider"
-      ? await ProviderProfile.findOne({ user: req.user.id })
-      : null
+    const txResult = await runInTransaction(async (session) => {
+      const booking = await Booking.findById(id, null, { session })
+      if (!booking) {
+        throw new HttpError(404, "Booking not found.")
+      }
 
-    const decision = evaluateBookingTransition({
-      booking,
-      nextStatus,
-      actor: req.user,
-      providerProfile,
+      const providerProfile = role === "provider"
+        ? await ProviderProfile.findOne({ user: req.user.id }, null, { session })
+        : null
+
+      const decision = evaluateBookingTransition({
+        booking,
+        nextStatus,
+        actor: req.user,
+        providerProfile,
+      })
+
+      if (!decision.allowed) {
+        throw new HttpError(decision.status, decision.message)
+      }
+
+      const condition = { _id: booking._id, status: booking.status }
+      const updateSet = { status: nextStatus }
+      if (decision.assignProvider) {
+        condition.provider = null
+        updateSet.provider = req.user.id
+      }
+
+      const updatedBooking = await Booking.findOneAndUpdate(
+        condition,
+        { $set: updateSet },
+        { returnDocument: "after", runValidators: true, session }
+      )
+
+      if (!updatedBooking) {
+        throw new HttpError(409, "Booking status has already changed.")
+      }
+
+      const [historyEntry] = await BookingStatusHistory.create([{
+        booking: updatedBooking._id,
+        status: nextStatus,
+        changedBy: req.user.id,
+        role,
+        note: typeof note === "string" ? note.trim() : "",
+        at: new Date(),
+      }], { session })
+
+      const populatedBooking = await Booking.findById(updatedBooking._id, null, { session })
+        .populate("service", "name category basePrice")
+        .populate("customer", "username email phone avatar location")
+        .populate("provider", "username email phone avatar location")
+
+      return {
+        previousStatus: booking.status,
+        bookingPayload: toBookingResponse(populatedBooking || updatedBooking),
+        historyEntry: toHistoryResponse(historyEntry),
+      }
     })
 
-    if (!decision.allowed) {
-      return res.status(decision.status).json({ message: decision.message })
-    }
-
-    const condition = { _id: booking._id, status: booking.status }
-    const updateSet = { status: nextStatus }
-    if (decision.assignProvider) {
-      condition.provider = null
-      updateSet.provider = req.user.id
-    }
-
-    const updatedBooking = await Booking.findOneAndUpdate(
-      condition,
-      { $set: updateSet },
-      { returnDocument: "after", runValidators: true }
-    )
-
-    if (!updatedBooking) {
-      return res.status(409).json({ message: "Booking status has already changed." })
-    }
-
-    const historyEntry = await BookingStatusHistory.create({
-      booking: updatedBooking._id,
-      status: nextStatus,
-      changedBy: req.user.id,
-      role,
-      note: typeof note === "string" ? note.trim() : "",
-      at: new Date(),
-    })
-
-    const populatedBooking = await Booking.findById(updatedBooking._id)
-      .populate("service", "name category basePrice")
-      .populate("customer", "username email phone avatar location")
-      .populate("provider", "username email phone avatar location")
-
-    const bookingPayload = toBookingResponse(populatedBooking || updatedBooking)
     try {
       await notifyBookingStatusChanged({
-        booking: bookingPayload,
-        previousStatus: booking.status,
+        booking: txResult.bookingPayload,
+        previousStatus: txResult.previousStatus,
         nextStatus,
         actorRole: role,
       })
@@ -358,12 +366,19 @@ async function updateBookingStatus(req, res) {
 
     return res.status(200).json({
       message: `Booking status updated to ${nextStatus}.`,
-      booking: bookingPayload,
-      historyEntry: toHistoryResponse(historyEntry),
+      booking: txResult.bookingPayload,
+      historyEntry: txResult.historyEntry,
     })
   } catch (error) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ message: error.message })
+    }
     console.error("Failed to update booking status:", error?.message || error)
-    return res.status(500).json({ message: "Unable to update booking status." })
+    return res.status(500).json({
+      message: isTransactionUnsupportedError(error)
+        ? error.message
+        : "Unable to update booking status.",
+    })
   }
 }
 

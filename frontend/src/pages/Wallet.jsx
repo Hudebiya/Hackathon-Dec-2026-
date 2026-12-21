@@ -1,5 +1,5 @@
 import { CreditCard, FileText, PlusCircle, Wallet as WalletIcon } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import api from '../api/axios.js'
 import DashboardStatCard from '../components/DashboardStatCard.jsx'
@@ -9,6 +9,13 @@ import './Admin.css'
 
 const PRESET_AMOUNTS = [1000, 2500, 5000, 10000]
 
+function generateIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `topup-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 function Wallet() {
   const toast = useToast()
   const [walletBalance, setWalletBalance] = useState(0)
@@ -17,6 +24,7 @@ function Wallet() {
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+  const idempotencyKeyRef = useRef(null)
 
   useEffect(() => {
     let active = true
@@ -42,20 +50,41 @@ function Wallet() {
     }
   }, [toast])
 
+  const handleAmountChange = (nextAmount) => {
+    if (nextAmount !== amount) {
+      idempotencyKeyRef.current = null
+      setAmount(nextAmount)
+    }
+  }
+
   const handleTopup = async (event) => {
     event.preventDefault()
+    if (submitting) return
     const numeric = Number(amount)
     if (!Number.isFinite(numeric) || numeric <= 0 || numeric > 50000) {
       toast.error('Enter a top-up amount between 1 and 50,000.')
       return
     }
 
+    if (!idempotencyKeyRef.current) {
+      idempotencyKeyRef.current = generateIdempotencyKey()
+    }
+
     setSubmitting(true)
     try {
-      const { data } = await api.post('/wallet/topup', { amount: numeric })
+      const { data } = await api.post(
+        '/wallet/topup',
+        { amount: numeric },
+        { headers: { 'Idempotency-Key': idempotencyKeyRef.current } }
+      )
+      idempotencyKeyRef.current = null
       setWalletBalance(data.walletBalance)
       toast.success(`${data.message} Balance: ${formatCurrency(data.walletBalance)}`)
     } catch (err) {
+      const status = err.response?.status
+      if (status && status < 500) {
+        idempotencyKeyRef.current = null
+      }
       toast.error(err.response?.data?.message || 'Top-up failed.')
     } finally {
       setSubmitting(false)
@@ -110,7 +139,7 @@ function Wallet() {
               min="1"
               max="50000"
               value={amount}
-              onChange={(event) => setAmount(event.target.value)}
+              onChange={(event) => handleAmountChange(event.target.value)}
               required
             />
           </label>
@@ -120,7 +149,7 @@ function Wallet() {
                 key={preset}
                 type="button"
                 className="admin-button admin-button-secondary"
-                onClick={() => setAmount(String(preset))}
+                onClick={() => handleAmountChange(String(preset))}
               >
                 +{preset.toLocaleString()}
               </button>

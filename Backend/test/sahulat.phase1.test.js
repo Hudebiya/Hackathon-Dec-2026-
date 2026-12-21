@@ -1,5 +1,9 @@
 import assert from "node:assert/strict"
+import http from "node:http"
 import { afterEach, test } from "node:test"
+import express from "express"
+import jwt from "jsonwebtoken"
+import mongoose from "mongoose"
 import Booking from "../src/models/Booking.model.js"
 import BookingStatusHistory, { IMMUTABLE_HISTORY_ERROR } from "../src/models/BookingStatusHistory.model.js"
 import Counter, { formatTrackingNumber, generateTrackingNumber } from "../src/models/Counter.model.js"
@@ -7,6 +11,7 @@ import Notification from "../src/models/Notification.model.js"
 import ProviderProfile from "../src/models/ProviderProfile.model.js"
 import Service from "../src/models/Service.model.js"
 import userModel from "../src/models/users.model.js"
+import { handleGoogleVerify } from "../src/config/passport.js"
 import { registerUser } from "../src/controllers/auth.controller.js"
 import {
   createBooking,
@@ -15,6 +20,7 @@ import {
   updateBookingStatus,
 } from "../src/controllers/booking.controller.js"
 import { canAccessBooking, requireRole } from "../src/middlewares/rbac.middleware.js"
+import adminRoutes from "../src/routes/admin.routes.js"
 import { evaluateBookingTransition } from "../src/utils/booking.transitions.js"
 
 const stubs = []
@@ -46,6 +52,9 @@ function createResponse() {
 
 function makeChainableQuery(resolvedValue) {
   return {
+    session() {
+      return this
+    },
     populate() {
       return this
     },
@@ -56,6 +65,34 @@ function makeChainableQuery(resolvedValue) {
       return Promise.resolve(resolvedValue).then(resolve, reject)
     },
   }
+}
+
+function stubTransactionSession({ onCommit, onAbort } = {}) {
+  const session = {
+    inTransaction: false,
+    committed: 0,
+    aborted: 0,
+    ended: 0,
+    async withTransaction(fn) {
+      this.inTransaction = true
+      try {
+        await fn()
+        this.committed += 1
+        if (onCommit) onCommit()
+      } catch (err) {
+        this.aborted += 1
+        if (onAbort) onAbort(err)
+        throw err
+      } finally {
+        this.inTransaction = false
+      }
+    },
+    async endSession() {
+      this.ended += 1
+    },
+  }
+  stubMethod(mongoose, "startSession", async () => session)
+  return session
 }
 
 afterEach(() => {
@@ -332,6 +369,7 @@ test("RBAC and booking ownership deny unauthorized actors", async () => {
   assert.equal(denyProviderHistoryRes.statusCode, 403)
 
   const denyProviderStatusRes = createResponse()
+  stubTransactionSession()
   stubMethod(ProviderProfile, "findOne", async () => ({ status: "verified", categories: ["home"], areas: ["Gulberg"] }))
   await updateBookingStatus({
     params: { id: bookingId },
@@ -373,6 +411,11 @@ test("BookingStatusHistory is append-only at schema level and records transition
   const providerId = "64b000000000000000000025"
   const customerId = "64b000000000000000000015"
   let createdHistoryPayload = null
+  const eventsOrder = []
+
+  const session = stubTransactionSession({
+    onCommit: () => eventsOrder.push("commit"),
+  })
 
   const requestedBooking = {
     _id: { toString: () => bookingId },
@@ -400,19 +443,29 @@ test("BookingStatusHistory is append-only at schema level and records transition
     categories: ["home"],
     areas: ["Gulberg"],
   }))
-  stubMethod(Booking, "findOneAndUpdate", async () => acceptedBooking)
-  stubMethod(BookingStatusHistory, "create", async (payload) => {
-    createdHistoryPayload = payload
-    return {
+  stubMethod(Booking, "findOneAndUpdate", async (_filter, _update, options) => {
+    assert.equal(options.session, session)
+    eventsOrder.push("bookingUpdate")
+    return acceptedBooking
+  })
+  stubMethod(BookingStatusHistory, "create", async (payload, options) => {
+    assert.ok(Array.isArray(payload))
+    assert.equal(options.session, session)
+    eventsOrder.push("historyCreate")
+    createdHistoryPayload = payload[0]
+    return [{
       _id: { toString: () => "64b000000000000000000301" },
+      ...payload[0],
+    }]
+  })
+  stubMethod(Notification, "create", async (payload) => {
+    eventsOrder.push("notify")
+    return {
+      _id: { toString: () => "64b000000000000000000401" },
       ...payload,
+      createdAt: new Date(),
     }
   })
-  stubMethod(Notification, "create", async (payload) => ({
-    _id: { toString: () => "64b000000000000000000401" },
-    ...payload,
-    createdAt: new Date(),
-  }))
 
   const res = createResponse()
   await updateBookingStatus({
@@ -422,10 +475,116 @@ test("BookingStatusHistory is append-only at schema level and records transition
   }, res)
 
   assert.equal(res.statusCode, 200)
+  assert.equal(session.committed, 1)
+  assert.equal(session.ended, 1)
+  assert.deepEqual(eventsOrder, ["bookingUpdate", "historyCreate", "commit", "notify"])
   assert.equal(createdHistoryPayload.status, "Accepted")
   assert.equal(createdHistoryPayload.changedBy, providerId)
   assert.equal(createdHistoryPayload.role, "provider")
   assert.equal(createdHistoryPayload.note, "On my schedule")
+})
+
+test("failed booking status write leaves no history row and aborts without notifications", async () => {
+  const bookingId = "64b000000000000000000106"
+  const providerId = "64b000000000000000000026"
+  const customerId = "64b000000000000000000016"
+  let historyCreateCalls = 0
+  let notificationCalls = 0
+
+  const session = stubTransactionSession()
+  stubMethod(Booking, "findById", () => makeChainableQuery({
+    _id: { toString: () => bookingId },
+    trackingNumber: "SH-2026-0006",
+    customer: customerId,
+    provider: null,
+    category: "home",
+    area: "Gulberg",
+    status: "Requested",
+  }))
+  stubMethod(ProviderProfile, "findOne", async () => ({
+    status: "verified",
+    categories: ["home"],
+    areas: ["Gulberg"],
+  }))
+  stubMethod(Booking, "findOneAndUpdate", async () => {
+    throw new Error("Write failed")
+  })
+  stubMethod(BookingStatusHistory, "create", async () => {
+    historyCreateCalls += 1
+    return []
+  })
+  stubMethod(Notification, "create", async () => {
+    notificationCalls += 1
+    return {}
+  })
+
+  const failRes = createResponse()
+  await updateBookingStatus({
+    params: { id: bookingId },
+    user: { id: providerId, role: "provider" },
+    body: { status: "Accepted" },
+  }, failRes)
+
+  assert.equal(failRes.statusCode, 500)
+  assert.equal(historyCreateCalls, 0)
+  assert.equal(notificationCalls, 0)
+  assert.equal(session.aborted, 1)
+  assert.equal(session.committed, 0)
+  assert.equal(session.ended, 1)
+
+  const session2 = stubTransactionSession()
+  stubMethod(Booking, "findOneAndUpdate", async () => null)
+  const conflictRes = createResponse()
+  await updateBookingStatus({
+    params: { id: bookingId },
+    user: { id: providerId, role: "provider" },
+    body: { status: "Accepted" },
+  }, conflictRes)
+
+  assert.equal(conflictRes.statusCode, 409)
+  assert.equal(historyCreateCalls, 0)
+  assert.equal(notificationCalls, 0)
+  assert.equal(session2.aborted, 1)
+  assert.equal(session2.ended, 1)
+
+  const session3 = stubTransactionSession()
+  stubMethod(Booking, "findOneAndUpdate", async () => ({
+    _id: { toString: () => bookingId },
+    status: "Accepted",
+  }))
+  stubMethod(BookingStatusHistory, "create", async () => {
+    throw new Error("History insert failed")
+  })
+  const historyFailRes = createResponse()
+  await updateBookingStatus({
+    params: { id: bookingId },
+    user: { id: providerId, role: "provider" },
+    body: { status: "Accepted" },
+  }, historyFailRes)
+
+  assert.equal(historyFailRes.statusCode, 500)
+  assert.equal(notificationCalls, 0)
+  assert.equal(session3.aborted, 1)
+  assert.equal(session3.committed, 0)
+  assert.equal(session3.ended, 1)
+
+  const unsupportedSession = {
+    async withTransaction() {
+      const err = new Error("Transaction numbers are only allowed on a replica set member or mongos")
+      err.code = 20
+      throw err
+    },
+    async endSession() {},
+  }
+  stubMethod(mongoose, "startSession", async () => unsupportedSession)
+  const unsupportedRes = createResponse()
+  await updateBookingStatus({
+    params: { id: bookingId },
+    user: { id: providerId, role: "provider" },
+    body: { status: "Accepted" },
+  }, unsupportedRes)
+  assert.equal(unsupportedRes.statusCode, 500)
+  assert.match(unsupportedRes.body.message, /transactions are not supported/i)
 })
 
 test("registerUser enforces ADMIN_INVITE_CODE for admin signup", async () => {
@@ -511,6 +670,112 @@ test("registerUser falls back to customer for disallowed signup roles", async ()
     assert.equal(createdRole, "customer")
     assert.equal(response.body.user.role, "customer")
   } finally {
+    if (prevSecret === undefined) delete process.env.JWT_SECRET_KEY
+    else process.env.JWT_SECRET_KEY = prevSecret
+  }
+})
+
+test("public register with role admin and no invite code becomes customer", async () => {
+  const prevSecret = process.env.JWT_SECRET_KEY
+  process.env.JWT_SECRET_KEY = "test-jwt-secret"
+
+  try {
+    let createdRole
+    stubMethod(userModel, "findOne", async () => null)
+    stubMethod(userModel, "create", async (doc) => {
+      createdRole = doc.role
+      return {
+        _id: { toString: () => "64b000000000000000000903" },
+        ...doc,
+        createdAt: new Date(),
+      }
+    })
+
+    const response = createResponse()
+    await registerUser({
+      body: {
+        username: "PublicAdminAttempt",
+        email: "publicadmin@test.local",
+        password: "Password123!",
+        role: "admin",
+      },
+    }, response)
+
+    assert.equal(response.statusCode, 201)
+    assert.equal(createdRole, "customer")
+    assert.equal(response.body.user.role, "customer")
+  } finally {
+    if (prevSecret === undefined) delete process.env.JWT_SECRET_KEY
+    else process.env.JWT_SECRET_KEY = prevSecret
+  }
+})
+
+test("Google OAuth creates new users with customer role", async () => {
+  let createdDoc
+  stubMethod(userModel, "findOne", async () => null)
+  stubMethod(userModel, "exists", async () => null)
+  stubMethod(userModel, "create", async (doc) => {
+    createdDoc = doc
+    return {
+      _id: { toString: () => "64b000000000000000000904" },
+      ...doc,
+    }
+  })
+
+  let verifyError = null
+  let verifiedUser = null
+  await handleGoogleVerify(
+    "access-token",
+    "refresh-token",
+    {
+      id: "google-sub-123",
+      displayName: "Google User",
+      emails: [{ value: "google.user@test.local" }],
+      photos: [{ value: "https://example.test/avatar.png" }],
+    },
+    (err, user) => {
+      verifyError = err
+      verifiedUser = user
+    }
+  )
+
+  assert.equal(verifyError, null)
+  assert.equal(createdDoc.role, "customer")
+  assert.equal(verifiedUser.role, "customer")
+})
+
+test("a customer token cannot call admin routes", async () => {
+  const prevSecret = process.env.JWT_SECRET_KEY
+  process.env.JWT_SECRET_KEY = "test-jwt-secret"
+
+  const testApp = express()
+  testApp.use(express.json())
+  testApp.use("/api/admin", adminRoutes)
+
+  const server = http.createServer(testApp)
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+
+  try {
+    const { port } = server.address()
+    const customerToken = jwt.sign(
+      { id: "64b000000000000000000905", role: "customer" },
+      process.env.JWT_SECRET_KEY,
+      { expiresIn: "1h" }
+    )
+
+    const statsRes = await fetch(`http://127.0.0.1:${port}/api/admin/stats`, {
+      headers: { Authorization: `Bearer ${customerToken}` },
+    })
+    assert.equal(statsRes.status, 403)
+    assert.deepEqual(await statsRes.json(), { message: "Forbidden" })
+
+    const bookingsRes = await fetch(`http://127.0.0.1:${port}/api/admin/bookings`, {
+      headers: { Authorization: `Bearer ${customerToken}` },
+    })
+    assert.equal(bookingsRes.status, 403)
+    assert.deepEqual(await bookingsRes.json(), { message: "Forbidden" })
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
     if (prevSecret === undefined) delete process.env.JWT_SECRET_KEY
     else process.env.JWT_SECRET_KEY = prevSecret
   }

@@ -1,3 +1,4 @@
+// Throwaway demo accounts: these passwords are public demo-only values rendered only when import.meta.env.VITE_DEMO_MODE === 'true'.
 export const roles = [
   { key: 'admin', label: 'Admin', email: 'adminportal@gmail.com', password: 'Admin123!' },
   { key: 'customer', label: 'Customer', email: 'customer@sahulat.local', password: 'test7788' },

@@ -14,11 +14,13 @@ import {
   UsersRound,
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import AuthToggle from '../components/auth/AuthToggle.jsx'
 import InputField from '../components/auth/InputField.jsx'
 import PasswordField from '../components/auth/PasswordField.jsx'
 import PasswordStrength from '../components/auth/PasswordStrength.jsx'
 import { useToast } from '../components/toast/useToast.js'
+import { useAuth } from '../context/useAuth.js'
 import api from '../api/axios.js'
 import brand, { floatingCards, roles, taglines } from '../config/brand.js'
 
@@ -58,16 +60,6 @@ const features = [
   { icon: Trophy, title: 'Make your mark', detail: 'Showcase your work to the world.' },
 ]
 
-const defaultLogin = async (data) => {
-  console.log('Login:', data)
-  // TODO: Replace this placeholder with your backend API call (axios).
-}
-
-const defaultSignup = async (data) => {
-  console.log('Signup:', data)
-  // TODO: Replace this placeholder with your backend API call (axios).
-}
-
 function Wordmark({ compact = false }) {
   return (
     <span
@@ -80,7 +72,10 @@ function Wordmark({ compact = false }) {
   )
 }
 
-function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = () => {} }) {
+function Auth({ onLogin, onSignup, onSuccess = () => {} }) {
+  const { login, signup } = useAuth()
+  const submitLogin = onLogin || login
+  const submitSignup = onSignup || signup
   const toast = useToast()
   const [mode, setMode] = useState('login')
   const [theme, setTheme] = useState(getInitialTheme)
@@ -99,7 +94,6 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
   const [loading, setLoading] = useState(false)
   const [googleLoading, setGoogleLoading] = useState(false)
   const [success, setSuccess] = useState(false)
-  const [notice, setNotice] = useState('')
   const cardRef = useRef(null)
   const fieldsGroupRef = useRef(null)
   const introductionRef = useRef(null)
@@ -362,14 +356,12 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
       [name]: type === 'checkbox' ? checked : value,
     }))
     setErrors((current) => ({ ...current, [name]: '', form: '' }))
-    setNotice('')
     setSuccess(false)
   }
 
   const changeMode = (nextMode) => {
     setMode(nextMode)
     setErrors({})
-    setNotice('')
     setSuccess(false)
   }
 
@@ -377,7 +369,6 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
     setSelectedLoginRole(getRoleValue(role))
     setValues((current) => ({ ...current, email: role.email, password: role.password }))
     setErrors((current) => ({ ...current, email: '', password: '', form: '' }))
-    setNotice('')
     setSuccess(false)
   }
 
@@ -385,6 +376,9 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
     const nextErrors = {}
     const email = values.email.trim()
 
+    if (isSignup && selectedRole !== 'customer' && selectedRole !== 'provider') {
+      nextErrors.form = 'Please choose a Customer or Provider role.'
+    }
     if (isSignup && !values.fullName.trim()) {
       nextErrors.fullName = 'Please enter your full name.'
     }
@@ -418,7 +412,6 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
 
   const handleSubmit = async (event) => {
     event.preventDefault()
-    setNotice('')
     const validationErrors = validate()
     setErrors(validationErrors)
     if (Object.keys(validationErrors).length > 0) {
@@ -431,17 +424,20 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
     setLoading(true)
     try {
       if (isSignup) {
-        const signupResult = await onSignup({
+        const signupRole = selectedRole === 'provider' ? 'provider' : 'customer'
+        const signupResult = await submitSignup({
           username: values.fullName.trim(),
           email: values.email.trim(),
           password: values.password,
-          role: selectedRole,
+          role: signupRole,
         })
         const responseRole = signupResult?.user?.role ?? signupResult?.data?.user?.role
-        if (typeof responseRole === 'string') setSelectedRole(responseRole)
+        if (responseRole === 'customer' || responseRole === 'provider') {
+          setSelectedRole(responseRole)
+        }
         toast.success('Your account was created successfully.')
       } else {
-        await onLogin({
+        await submitLogin({
           email: values.email.trim(),
           password: values.password,
           rememberMe: values.rememberMe,
@@ -450,7 +446,9 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
       }
       setSuccess(true)
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Something went wrong. Please try again.'
+      const message =
+        error?.response?.data?.message ||
+        (error instanceof Error ? error.message : 'Something went wrong. Please try again.')
       toast.error(`${isSignup ? 'Sign-up' : 'Login'} failed: ${message}`)
       setErrors({
         form: message,
@@ -459,10 +457,6 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
     } finally {
       setLoading(false)
     }
-  }
-
-  const handleForgotPassword = () => {
-    setNotice('Password reset can be connected to your backend here.')
   }
 
   const handleGoogleSignIn = () => {
@@ -784,8 +778,8 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
                           className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--primary)]"
                         />
                         <span>
-                          I agree to the <a href="#terms" className="font-semibold text-[var(--text)] underline decoration-[var(--border)] underline-offset-2 hover:text-[var(--accent-foreground)]">Terms of Service</a> and{' '}
-                          <a href="#privacy" className="font-semibold text-[var(--text)] underline decoration-[var(--border)] underline-offset-2 hover:text-[var(--accent-foreground)]">Privacy Policy</a>.
+                          I agree to the <Link to="/terms" className="font-semibold text-[var(--text)] underline decoration-[var(--border)] underline-offset-2 hover:text-[var(--accent-foreground)]">Terms of Service</Link> and{' '}
+                          <Link to="/privacy" className="font-semibold text-[var(--text)] underline decoration-[var(--border)] underline-offset-2 hover:text-[var(--accent-foreground)]">Privacy Policy</Link>.
                         </span>
                       </label>
                       {errors.acceptedTerms && (
@@ -810,22 +804,13 @@ function Auth({ onLogin = defaultLogin, onSignup = defaultSignup, onSuccess = ()
                       />
                       Remember me
                     </label>
-                    <button
-                      type="button"
-                      onClick={handleForgotPassword}
-                      className="font-semibold text-[var(--accent-foreground)] transition hover:text-[var(--text)]"
-                    >
-                      Forgot password?
-                    </button>
+                    <span className="text-[var(--text-muted)]">
+                      Password reset is not available in this demo
+                    </span>
                   </div>
                 )}
                 </div>
 
-                {notice && (
-                  <p role="status" className="text-xs text-[var(--text-muted)]">
-                    {notice}
-                  </p>
-                )}
                 {errors.form && (
                   <p role="alert" className="rounded-lg bg-[color-mix(in_srgb,var(--danger)_10%,transparent)] px-3 py-2 text-xs text-[var(--danger)]">
                     {errors.form}

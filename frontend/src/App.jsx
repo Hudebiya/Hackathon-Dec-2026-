@@ -21,11 +21,13 @@ import BookingForm from './pages/BookingForm.jsx'
 import Dashboard from './pages/Dashboard.jsx'
 import MyBookings from './pages/MyBookings.jsx'
 import Notifications from './pages/Notifications.jsx'
+import Privacy from './pages/Privacy.jsx'
 import Profile from './pages/Profile.jsx'
 import ProviderApply from './pages/ProviderApply.jsx'
 import ProviderJobs from './pages/ProviderJobs.jsx'
 import Receipt from './pages/Receipt.jsx'
 import Services from './pages/Services.jsx'
+import Terms from './pages/Terms.jsx'
 import Wallet from './pages/Wallet.jsx'
 import { ComingSoonPage } from './pages/DashboardPages.jsx'
 import { DashboardNotFoundPage, NotFoundPage } from './pages/NotFound.jsx'
@@ -101,6 +103,8 @@ function AppRoutes() {
         <Routes>
           <Route path="/" element={<AuthRoute />} />
           <Route path="/auth/callback" element={<AuthCallback />} />
+          <Route path="/terms" element={<Terms />} />
+          <Route path="/privacy" element={<Privacy />} />
           <Route
             path="/welcome"
             element={

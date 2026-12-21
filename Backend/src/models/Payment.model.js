@@ -46,12 +46,14 @@ export function formatReceiptNumber(seq, year = new Date().getUTCFullYear()) {
   return `RCP-${year}-${padded}`
 }
 
-export async function generateReceiptNumber(year = new Date().getUTCFullYear()) {
+export async function generateReceiptNumber(year = new Date().getUTCFullYear(), options = {}) {
   const key = `payment:${year}`
+  const updateOptions = { returnDocument: "after", upsert: true }
+  if (options.session) updateOptions.session = options.session
   const counter = await Counter.findOneAndUpdate(
     { key },
     { $inc: { seq: 1 } },
-    { returnDocument: "after", upsert: true }
+    updateOptions
   )
   return formatReceiptNumber(counter.seq, year)
 }

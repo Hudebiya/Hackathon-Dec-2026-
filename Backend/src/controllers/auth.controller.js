@@ -25,10 +25,13 @@ async function registerUser(req, res) {
     let role = ALLOWED_SIGNUP_ROLES.has(requestedRole) ? requestedRole : "customer";
     if (requestedRole === "admin") {
         const expectedInviteCode = process.env.ADMIN_INVITE_CODE;
-        if (!expectedInviteCode || typeof inviteCode !== "string" || inviteCode !== expectedInviteCode) {
+        if (inviteCode === undefined || inviteCode === "") {
+            role = "customer";
+        } else if (!expectedInviteCode || typeof inviteCode !== "string" || inviteCode !== expectedInviteCode) {
             return res.status(403).json({ message: "Invalid admin invite code" });
+        } else {
+            role = "admin";
         }
-        role = "admin";
     }
 
     const userAlreadyExists= await userModel.findOne({

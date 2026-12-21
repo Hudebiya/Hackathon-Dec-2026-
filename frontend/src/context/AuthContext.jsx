@@ -22,11 +22,29 @@ function clearWelcomeFlag() {
   }
 }
 
+function readStoredAuth(key) {
+  return window.localStorage.getItem(key) || window.sessionStorage.getItem(key)
+}
+
+function clearStoredAuth() {
+  window.localStorage.removeItem(TOKEN_KEY)
+  window.localStorage.removeItem(AUTH_METHOD_KEY)
+  window.sessionStorage.removeItem(TOKEN_KEY)
+  window.sessionStorage.removeItem(AUTH_METHOD_KEY)
+}
+
+function storeSessionAuth(authToken, authMethod, rememberMe) {
+  clearStoredAuth()
+  const storage = rememberMe ? window.localStorage : window.sessionStorage
+  storage.setItem(TOKEN_KEY, authToken)
+  storage.setItem(AUTH_METHOD_KEY, authMethod)
+}
+
 export function AuthProvider({ children }) {
-  const [token, setToken] = useState(() => window.localStorage.getItem(TOKEN_KEY))
+  const [token, setToken] = useState(() => readStoredAuth(TOKEN_KEY))
   const [user, setUser] = useState(null)
-  const [loading, setLoading] = useState(() => Boolean(window.localStorage.getItem(TOKEN_KEY)))
-  const [hasPassword, setHasPassword] = useState(() => window.localStorage.getItem(AUTH_METHOD_KEY) !== 'google')
+  const [loading, setLoading] = useState(() => Boolean(readStoredAuth(TOKEN_KEY)))
+  const [hasPassword, setHasPassword] = useState(() => readStoredAuth(AUTH_METHOD_KEY) !== 'google')
   const [welcomeTransitionPending, setWelcomeTransitionPending] = useState(false)
   const initialToken = useRef(token)
 
@@ -43,8 +61,7 @@ export function AuthProvider({ children }) {
         }
       } catch (error) {
         if (active && error?.response?.status === 401) {
-          window.localStorage.removeItem(TOKEN_KEY)
-          window.localStorage.removeItem(AUTH_METHOD_KEY)
+          clearStoredAuth()
           setToken(null)
           setUser(null)
           setHasPassword(false)
@@ -60,12 +77,11 @@ export function AuthProvider({ children }) {
     }
   }, [])
 
-  const saveSession = useCallback((data) => {
+  const saveSession = useCallback((data, { rememberMe = false } = {}) => {
     if (!data?.token || !data?.user) {
       throw new Error('The server returned an invalid authentication response.')
     }
-    window.localStorage.setItem(TOKEN_KEY, data.token)
-    window.localStorage.setItem(AUTH_METHOD_KEY, 'password')
+    storeSessionAuth(data.token, 'password', Boolean(rememberMe))
     setToken(data.token)
     setUser(data.user)
     setHasPassword(true)
@@ -73,19 +89,19 @@ export function AuthProvider({ children }) {
     return data
   }, [])
 
-  const login = useCallback(async ({ email, password }) => {
+  const login = useCallback(async ({ email, password, rememberMe = false }) => {
     try {
       const { data } = await api.post('/auth/login', { email, password })
-      return saveSession(data)
+      return saveSession(data, { rememberMe })
     } catch (error) {
       throw toAuthError(error)
     }
   }, [saveSession])
 
-  const signup = useCallback(async ({ username, email, password, role }) => {
+  const signup = useCallback(async ({ username, email, password, role, rememberMe = false }) => {
     try {
       const { data } = await api.post('/auth/register', { username, email, password, role })
-      return saveSession(data)
+      return saveSession(data, { rememberMe })
     } catch (error) {
       throw toAuthError(error)
     }
@@ -93,8 +109,7 @@ export function AuthProvider({ children }) {
 
   const loginWithToken = useCallback(async (authToken) => {
     if (!authToken) {
-      window.localStorage.removeItem(TOKEN_KEY)
-      window.localStorage.removeItem(AUTH_METHOD_KEY)
+      clearStoredAuth()
       setToken(null)
       setUser(null)
       setHasPassword(false)
@@ -118,8 +133,7 @@ export function AuthProvider({ children }) {
       return data.user
     } catch (error) {
       if (error?.response?.status === 401) {
-        window.localStorage.removeItem(TOKEN_KEY)
-        window.localStorage.removeItem(AUTH_METHOD_KEY)
+        clearStoredAuth()
         setToken(null)
         setUser(null)
         setHasPassword(false)
@@ -138,8 +152,7 @@ export function AuthProvider({ children }) {
     } catch (error) {
       requestError = toAuthError(error)
     } finally {
-      window.localStorage.removeItem(TOKEN_KEY)
-      window.localStorage.removeItem(AUTH_METHOD_KEY)
+      clearStoredAuth()
       setToken(null)
       setUser(null)
       setHasPassword(false)

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict"
 import { afterEach, test } from "node:test"
 import jwt from "jsonwebtoken"
+import mongoose from "mongoose"
 import Booking from "../src/models/Booking.model.js"
 import Counter from "../src/models/Counter.model.js"
 import Notification from "../src/models/Notification.model.js"
 import Payment from "../src/models/Payment.model.js"
 import ProviderProfile from "../src/models/ProviderProfile.model.js"
+import WalletTopup from "../src/models/WalletTopup.model.js"
 import userModel from "../src/models/users.model.js"
 import { markNotificationRead } from "../src/controllers/notification.controller.js"
 import { rejectProvider, verifyProvider } from "../src/controllers/provider.controller.js"
@@ -43,6 +45,30 @@ afterEach(() => {
   }
 })
 
+function stubTransactionSession({ onCommit, onAbort } = {}) {
+  const session = {
+    committed: 0,
+    aborted: 0,
+    ended: 0,
+    async withTransaction(fn) {
+      try {
+        await fn()
+        this.committed += 1
+        if (onCommit) onCommit()
+      } catch (err) {
+        this.aborted += 1
+        if (onAbort) onAbort(err)
+        throw err
+      }
+    },
+    async endSession() {
+      this.ended += 1
+    },
+  }
+  stubMethod(mongoose, "startSession", async () => session)
+  return session
+}
+
 test("payBooking is idempotent: retrying with the same Idempotency-Key charges only once", async () => {
   const bookingId = "64b000000000000000000501"
   const customerId = "64b000000000000000000511"
@@ -51,6 +77,8 @@ test("payBooking is idempotent: retrying with the same Idempotency-Key charges o
   let debitCalls = 0
   let paymentCreateCalls = 0
   let storedPayment = null
+  const order = []
+  const session = stubTransactionSession({ onCommit: () => order.push("commit") })
   const bookingDoc = {
     _id: { toString: () => bookingId },
     trackingNumber: "SH-2026-0001",
@@ -69,33 +97,44 @@ test("payBooking is idempotent: retrying with the same Idempotency-Key charges o
     return null
   })
   stubMethod(Booking, "findById", async () => bookingDoc)
-  stubMethod(Payment, "create", async (payload) => {
+  stubMethod(Payment, "create", async (payload, options) => {
+    assert.ok(Array.isArray(payload))
+    assert.equal(options.session, session)
     paymentCreateCalls += 1
+    order.push("paymentCreate")
     storedPayment = {
       _id: { toString: () => "64b000000000000000000601" },
-      ...payload,
+      ...payload[0],
       createdAt: new Date("2026-12-06T07:00:00.000Z"),
       async save() { return this },
     }
-    return storedPayment
+    return [storedPayment]
   })
-  stubMethod(userModel, "findOneAndUpdate", async () => {
+  stubMethod(userModel, "findOneAndUpdate", async (_filter, _update, options) => {
+    assert.equal(options.session, session)
     debitCalls += 1
+    order.push("debit")
     walletBalance -= 1500
     return { _id: customerId, walletBalance }
   })
   stubMethod(userModel, "findById", () => ({
     select: async () => ({ _id: customerId, walletBalance }),
+    walletBalance,
   }))
-  stubMethod(Booking, "findOneAndUpdate", async () => {
+  stubMethod(Booking, "findOneAndUpdate", async (_filter, _update, options) => {
+    assert.equal(options.session, session)
+    order.push("bookingPaid")
     bookingDoc.paymentStatus = "paid"
     return bookingDoc
   })
-  stubMethod(Notification, "create", async (payload) => ({
-    _id: { toString: () => "64b000000000000000000701" },
-    ...payload,
-    createdAt: new Date(),
-  }))
+  stubMethod(Notification, "create", async (payload) => {
+    order.push("notify")
+    return {
+      _id: { toString: () => "64b000000000000000000701" },
+      ...payload,
+      createdAt: new Date(),
+    }
+  })
 
   const req = {
     params: { id: bookingId },
@@ -111,6 +150,9 @@ test("payBooking is idempotent: retrying with the same Idempotency-Key charges o
   assert.equal(walletBalance, 3500)
   assert.equal(firstRes.body.payment.receiptNumber, "RCP-2026-0001")
   assert.equal(firstRes.body.booking.paymentStatus, "paid")
+  assert.equal(session.committed, 1)
+  assert.equal(session.ended, 1)
+  assert.deepEqual(order, ["debit", "bookingPaid", "paymentCreate", "commit", "notify"])
 
   const secondRes = createResponse()
   await payBooking(req, secondRes)
@@ -126,6 +168,7 @@ test("payBooking returns 402 and marks payment failed on insufficient balance, a
   const customerId = "64b000000000000000000512"
   let createdPayment = null
 
+  stubTransactionSession()
   stubMethod(Counter, "findOneAndUpdate", async () => ({ key: "payment:2026", seq: 2 }))
   stubMethod(Payment, "findOne", async () => null)
   stubMethod(Booking, "findById", async () => ({
@@ -139,11 +182,11 @@ test("payBooking returns 402 and marks payment failed on insufficient balance, a
   stubMethod(Payment, "create", async (payload) => {
     createdPayment = {
       _id: { toString: () => "64b000000000000000000602" },
-      ...payload,
+      ...payload[0],
       createdAt: new Date(),
       async save() { return this },
     }
-    return createdPayment
+    return [createdPayment]
   })
   stubMethod(userModel, "findOneAndUpdate", async () => null)
 
@@ -187,17 +230,67 @@ test("payBooking returns 402 and marks payment failed on insufficient balance, a
   assert.equal(paidRes.statusCode, 409)
 })
 
-test("topupWallet enforces cap and labels simulated response, and receipt checks ownership", async () => {
+test("topupWallet requires Idempotency-Key, credits once on retry, enforces cap, and receipt checks ownership", async () => {
   const capRes = createResponse()
-  await topupWallet({ user: { id: "u1" }, body: { amount: 100000 } }, capRes)
+  await topupWallet({ user: { id: "u1" }, body: { amount: 100000 }, get: () => "idem-cap" }, capRes)
   assert.equal(capRes.statusCode, 400)
 
-  stubMethod(userModel, "findByIdAndUpdate", async () => ({ walletBalance: 2500 }))
+  const missingKeyRes = createResponse()
+  await topupWallet({ user: { id: "u1" }, body: { amount: 2500 }, get: () => undefined }, missingKeyRes)
+  assert.equal(missingKeyRes.statusCode, 400)
+  assert.equal(missingKeyRes.body.message, "Idempotency-Key header is required.")
+
+  const uniqueIndex = WalletTopup.schema.indexes().find(
+    ([fields, opts]) => fields.user === 1 && fields.idempotencyKey === 1 && opts?.unique === true
+  )
+  assert.ok(uniqueIndex)
+
+  let balance = 0
+  let creditCalls = 0
+  let storedTopup = null
+  const session = stubTransactionSession()
+
+  stubMethod(WalletTopup, "findOne", async ({ user, idempotencyKey }) => {
+    if (storedTopup && storedTopup.user === user && storedTopup.idempotencyKey === idempotencyKey) {
+      return storedTopup
+    }
+    return null
+  })
+  stubMethod(userModel, "findByIdAndUpdate", async (_id, update, options) => {
+    assert.equal(options.session, session)
+    creditCalls += 1
+    balance += update.$inc.walletBalance
+    return { walletBalance: balance }
+  })
+  stubMethod(WalletTopup, "create", async (docs, options) => {
+    assert.ok(Array.isArray(docs))
+    assert.equal(options.session, session)
+    storedTopup = docs[0]
+    return [storedTopup]
+  })
+
+  const topupReq = {
+    user: { id: "u1" },
+    body: { amount: 2500 },
+    get: (header) => (header.toLowerCase() === "idempotency-key" ? "idem-topup-1" : undefined),
+  }
+
   const okRes = createResponse()
-  await topupWallet({ user: { id: "u1" }, body: { amount: 2500 } }, okRes)
+  await topupWallet(topupReq, okRes)
   assert.equal(okRes.statusCode, 200)
   assert.equal(okRes.body.simulated, true)
+  assert.equal(okRes.body.amount, 2500)
   assert.equal(okRes.body.walletBalance, 2500)
+  assert.equal(creditCalls, 1)
+  assert.equal(session.committed, 1)
+  assert.equal(session.ended, 1)
+
+  const retryRes = createResponse()
+  await topupWallet(topupReq, retryRes)
+  assert.equal(retryRes.statusCode, 200)
+  assert.deepEqual(retryRes.body, okRes.body)
+  assert.equal(creditCalls, 1)
+  assert.equal(balance, 2500)
 
   const bookingId = "64b000000000000000000503"
   stubMethod(Booking, "findById", () => ({

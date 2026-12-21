@@ -1,11 +1,18 @@
 import mongoose from "mongoose"
 import Booking from "../models/Booking.model.js"
 import Payment, { generateReceiptNumber } from "../models/Payment.model.js"
+import WalletTopup from "../models/WalletTopup.model.js"
 import userModel from "../models/users.model.js"
 import { extractId, normalizeRole } from "../middlewares/rbac.middleware.js"
 import { notifyBookingPaid } from "../services/notification.service.js"
+import { HttpError, isTransactionUnsupportedError, runInTransaction } from "../utils/transaction.js"
 
 const MAX_TOPUP_AMOUNT = 50000
+
+function getIdempotencyKey(req) {
+  const rawKey = typeof req.get === "function" ? req.get("Idempotency-Key") : undefined
+  return typeof rawKey === "string" ? rawKey.trim() : ""
+}
 
 function toPaymentResponse(payment) {
   const bookingObj = payment.booking && typeof payment.booking === "object" && payment.booking._id
@@ -81,25 +88,106 @@ async function topupWallet(req, res) {
     return res.status(400).json({ message: `Top-up amount cannot exceed ${MAX_TOPUP_AMOUNT}.` })
   }
 
-  try {
-    const updatedUser = await userModel.findByIdAndUpdate(
-      req.user.id,
-      { $inc: { walletBalance: amount } },
-      { returnDocument: "after", projection: { walletBalance: 1 } }
-    )
+  const idempotencyKey = getIdempotencyKey(req)
+  if (!idempotencyKey) {
+    return res.status(400).json({ message: "Idempotency-Key header is required." })
+  }
 
-    if (!updatedUser) {
-      return res.status(401).json({ message: "User session is no longer valid" })
+  try {
+    const existingTopup = await WalletTopup.findOne({ user: req.user.id, idempotencyKey })
+    if (existingTopup) {
+      return res.status(200).json({
+        simulated: true,
+        message: "Simulated wallet top-up successful.",
+        amount: existingTopup.amount,
+        walletBalance: existingTopup.walletBalance,
+      })
     }
 
-    return res.status(200).json({
-      simulated: true,
-      message: "Simulated wallet top-up successful.",
-      amount,
-      walletBalance: updatedUser.walletBalance ?? 0,
+    const result = await runInTransaction(async (session) => {
+      const replayInSession = await WalletTopup.findOne(
+        { user: req.user.id, idempotencyKey },
+        null,
+        { session }
+      )
+      if (replayInSession) {
+        return {
+          simulated: true,
+          message: "Simulated wallet top-up successful.",
+          amount: replayInSession.amount,
+          walletBalance: replayInSession.walletBalance,
+        }
+      }
+
+      const updatedUser = await userModel.findByIdAndUpdate(
+        req.user.id,
+        { $inc: { walletBalance: amount } },
+        { returnDocument: "after", projection: { walletBalance: 1 }, session }
+      )
+
+      if (!updatedUser) {
+        throw new HttpError(401, "User session is no longer valid")
+      }
+
+      const nextBalance = updatedUser.walletBalance ?? 0
+      await WalletTopup.create([{
+        user: req.user.id,
+        idempotencyKey,
+        amount,
+        walletBalance: nextBalance,
+      }], { session })
+
+      return {
+        simulated: true,
+        message: "Simulated wallet top-up successful.",
+        amount,
+        walletBalance: nextBalance,
+      }
     })
-  } catch {
+
+    return res.status(200).json(result)
+  } catch (error) {
+    if (error?.code === 11000) {
+      const replay = await WalletTopup.findOne({ user: req.user.id, idempotencyKey })
+      if (replay) {
+        return res.status(200).json({
+          simulated: true,
+          message: "Simulated wallet top-up successful.",
+          amount: replay.amount,
+          walletBalance: replay.walletBalance,
+        })
+      }
+    }
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ message: error.message })
+    }
+    if (isTransactionUnsupportedError(error)) {
+      return res.status(500).json({ message: error.message })
+    }
     return res.status(500).json({ message: "Unable to top up wallet." })
+  }
+}
+
+async function buildPaymentReplayResponse({ payment, bookingId, userId, session = null }) {
+  if (extractId(payment.booking) !== bookingId) {
+    throw new HttpError(409, "Idempotency-Key was already used for another booking.")
+  }
+  const options = session ? { session } : {}
+  const [booking, user] = await Promise.all([
+    Booking.findById(bookingId, null, options),
+    userModel.findById(userId, { walletBalance: 1 }, options),
+  ])
+  return {
+    status: 200,
+    body: {
+      message: payment.status === "success"
+        ? "Payment successful."
+        : "Insufficient wallet balance.",
+      payment: toPaymentResponse(payment),
+      booking: toBookingPaySummary(booking),
+      walletBalance: user?.walletBalance ?? 0,
+    },
+    notify: false,
   }
 }
 
@@ -109,8 +197,7 @@ async function payBooking(req, res) {
     return res.status(400).json({ message: "Invalid booking ID." })
   }
 
-  const rawKey = req.get("Idempotency-Key")
-  const idempotencyKey = typeof rawKey === "string" ? rawKey.trim() : ""
+  const idempotencyKey = getIdempotencyKey(req)
   if (!idempotencyKey) {
     return res.status(400).json({ message: "Idempotency-Key header is required." })
   }
@@ -118,114 +205,141 @@ async function payBooking(req, res) {
   try {
     const existingPayment = await Payment.findOne({ customer: req.user.id, idempotencyKey })
     if (existingPayment) {
-      if (extractId(existingPayment.booking) !== id) {
-        return res.status(409).json({ message: "Idempotency-Key was already used for another booking." })
-      }
-      const [booking, user] = await Promise.all([
-        Booking.findById(id),
-        userModel.findById(req.user.id).select("walletBalance"),
-      ])
-      return res.status(200).json({
-        message: existingPayment.status === "success"
-          ? "Payment successful."
-          : "Insufficient wallet balance.",
-        payment: toPaymentResponse(existingPayment),
-        booking: toBookingPaySummary(booking),
-        walletBalance: user?.walletBalance ?? 0,
+      const replay = await buildPaymentReplayResponse({
+        payment: existingPayment,
+        bookingId: id,
+        userId: req.user.id,
       })
+      return res.status(replay.status).json(replay.body)
     }
 
-    const booking = await Booking.findById(id)
-    if (!booking) {
-      return res.status(404).json({ message: "Booking not found." })
-    }
-    if (extractId(booking.customer) !== req.user.id) {
-      return res.status(403).json({ message: "Forbidden" })
-    }
-    if (booking.status === "Cancelled") {
-      return res.status(400).json({ message: "Cancelled bookings cannot be paid." })
-    }
-    if (booking.paymentStatus === "paid") {
-      return res.status(409).json({ message: "Booking is already paid." })
-    }
+    const txResult = await runInTransaction(async (session) => {
+      const replayInSession = await Payment.findOne(
+        { customer: req.user.id, idempotencyKey },
+        null,
+        { session }
+      )
+      if (replayInSession) {
+        return buildPaymentReplayResponse({
+          payment: replayInSession,
+          bookingId: id,
+          userId: req.user.id,
+          session,
+        })
+      }
 
-    const amount = Number(booking.price)
-    const receiptNumber = await generateReceiptNumber()
+      const booking = await Booking.findById(id, null, { session })
+      if (!booking) {
+        throw new HttpError(404, "Booking not found.")
+      }
+      if (extractId(booking.customer) !== req.user.id) {
+        throw new HttpError(403, "Forbidden")
+      }
+      if (booking.status === "Cancelled") {
+        throw new HttpError(400, "Cancelled bookings cannot be paid.")
+      }
+      if (booking.paymentStatus === "paid") {
+        throw new HttpError(409, "Booking is already paid.")
+      }
 
-    let payment
-    try {
-      payment = await Payment.create({
+      const amount = Number(booking.price)
+      const receiptNumber = await generateReceiptNumber(undefined, { session })
+
+      const debitedUser = await userModel.findOneAndUpdate(
+        { _id: req.user.id, walletBalance: { $gte: amount } },
+        { $inc: { walletBalance: -amount } },
+        { returnDocument: "after", projection: { walletBalance: 1 }, session }
+      )
+
+      if (!debitedUser) {
+        const [failedPayment] = await Payment.create([{
+          booking: booking._id,
+          customer: req.user.id,
+          amount,
+          status: "failed",
+          idempotencyKey,
+          receiptNumber,
+        }], { session })
+
+        return {
+          status: 402,
+          body: {
+            message: "Insufficient wallet balance.",
+            payment: toPaymentResponse(failedPayment),
+          },
+          notify: false,
+        }
+      }
+
+      const updatedBooking = await Booking.findOneAndUpdate(
+        { _id: booking._id, paymentStatus: "unpaid", status: { $ne: "Cancelled" } },
+        { $set: { paymentStatus: "paid" } },
+        { returnDocument: "after", session }
+      )
+
+      if (!updatedBooking) {
+        throw new HttpError(409, "Booking is already paid or cancelled.")
+      }
+
+      const [payment] = await Payment.create([{
         booking: booking._id,
         customer: req.user.id,
         amount,
         status: "success",
         idempotencyKey,
         receiptNumber,
-      })
-    } catch (error) {
-      if (error?.code === 11000) {
-        const replay = await Payment.findOne({ customer: req.user.id, idempotencyKey })
-        if (replay) {
-          const user = await userModel.findById(req.user.id).select("walletBalance")
-          return res.status(200).json({
-            message: replay.status === "success"
-              ? "Payment successful."
-              : "Insufficient wallet balance.",
-            payment: toPaymentResponse(replay),
-            booking: toBookingPaySummary(booking),
-            walletBalance: user?.walletBalance ?? 0,
+      }], { session })
+
+      return {
+        status: 200,
+        body: {
+          message: "Payment successful.",
+          payment: toPaymentResponse(payment),
+          booking: toBookingPaySummary(updatedBooking),
+          walletBalance: debitedUser.walletBalance ?? 0,
+        },
+        notify: true,
+        updatedBooking,
+        payment,
+      }
+    })
+
+    if (txResult.notify) {
+      try {
+        await notifyBookingPaid({ booking: txResult.updatedBooking, payment: txResult.payment })
+      } catch (notifyError) {
+        console.error("Failed to send payment notification:", notifyError?.message || notifyError)
+      }
+    }
+
+    return res.status(txResult.status).json(txResult.body)
+  } catch (error) {
+    if (error?.code === 11000) {
+      const replay = await Payment.findOne({ customer: req.user.id, idempotencyKey })
+      if (replay) {
+        try {
+          const response = await buildPaymentReplayResponse({
+            payment: replay,
+            bookingId: id,
+            userId: req.user.id,
           })
+          return res.status(response.status).json(response.body)
+        } catch (replayError) {
+          if (replayError instanceof HttpError) {
+            return res.status(replayError.status).json({ message: replayError.message })
+          }
         }
       }
-      throw error
     }
-
-    const debitedUser = await userModel.findOneAndUpdate(
-      { _id: req.user.id, walletBalance: { $gte: amount } },
-      { $inc: { walletBalance: -amount } },
-      { returnDocument: "after", projection: { walletBalance: 1 } }
-    )
-
-    if (!debitedUser) {
-      payment.status = "failed"
-      await payment.save()
-      return res.status(402).json({
-        message: "Insufficient wallet balance.",
-        payment: toPaymentResponse(payment),
-      })
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ message: error.message })
     }
-
-    const updatedBooking = await Booking.findOneAndUpdate(
-      { _id: booking._id, paymentStatus: "unpaid", status: { $ne: "Cancelled" } },
-      { $set: { paymentStatus: "paid" } },
-      { returnDocument: "after" }
-    )
-
-    if (!updatedBooking) {
-      await userModel.findOneAndUpdate(
-        { _id: req.user.id },
-        { $inc: { walletBalance: amount } }
-      )
-      payment.status = "failed"
-      await payment.save()
-      return res.status(409).json({ message: "Booking is already paid or cancelled." })
-    }
-
-    try {
-      await notifyBookingPaid({ booking: updatedBooking, payment })
-    } catch (notifyError) {
-      console.error("Failed to send payment notification:", notifyError?.message || notifyError)
-    }
-
-    return res.status(200).json({
-      message: "Payment successful.",
-      payment: toPaymentResponse(payment),
-      booking: toBookingPaySummary(updatedBooking),
-      walletBalance: debitedUser.walletBalance ?? 0,
-    })
-  } catch (error) {
     console.error("Failed to process booking payment:", error?.message || error)
-    return res.status(500).json({ message: "Unable to process booking payment." })
+    return res.status(500).json({
+      message: isTransactionUnsupportedError(error)
+        ? error.message
+        : "Unable to process booking payment.",
+    })
   }
 }
 
