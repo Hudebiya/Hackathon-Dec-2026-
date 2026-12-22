@@ -2,6 +2,7 @@ import { ArrowRight, Briefcase, CheckCircle2, RefreshCw, ShieldAlert } from 'luc
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import api from '../api/axios.js'
+import BookingChatPanel from '../components/BookingChatPanel.jsx'
 import { useToast } from '../components/toast/useToast.js'
 import { useAuth } from '../context/useAuth.js'
 import { useSocket } from '../context/useSocket.js'
@@ -284,6 +285,19 @@ function ProviderJobs() {
           </table>
         </div>
       </section>
+
+      {myJobs.length > 0 && (
+        <section className="booking-chat-grid">
+          {myJobs.map((job) => (
+            <BookingChatPanel
+              key={job.id}
+              bookingId={job.id}
+              providerAssigned={Boolean(job.provider)}
+              status={job.status}
+            />
+          ))}
+        </section>
+      )}
     </div>
   )
 }

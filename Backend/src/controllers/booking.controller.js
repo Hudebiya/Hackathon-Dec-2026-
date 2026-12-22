@@ -1,11 +1,13 @@
 import mongoose from "mongoose"
 import Booking, { BOOKING_STATUSES } from "../models/Booking.model.js"
 import BookingStatusHistory from "../models/BookingStatusHistory.model.js"
+import BookingMessage from "../models/BookingMessage.model.js"
 import { generateTrackingNumber } from "../models/Counter.model.js"
 import ProviderProfile from "../models/ProviderProfile.model.js"
 import Service, { SERVICE_CATEGORIES } from "../models/Service.model.js"
-import { canAccessBooking, normalizeRole } from "../middlewares/rbac.middleware.js"
-import { notifyBookingCreated, notifyBookingStatusChanged } from "../services/notification.service.js"
+import { canAccessBooking, extractId, normalizeRole } from "../middlewares/rbac.middleware.js"
+import { createAndEmitNotification, notifyBookingCreated, notifyBookingStatusChanged } from "../services/notification.service.js"
+import { safeEmitToUser } from "../socket/index.js"
 import { evaluateBookingTransition } from "../utils/booking.transitions.js"
 import { HttpError, isTransactionUnsupportedError, runInTransaction } from "../utils/transaction.js"
 
@@ -382,10 +384,143 @@ async function updateBookingStatus(req, res) {
   }
 }
 
+function toMessageResponse(message, sender = null) {
+  const senderSummary = sender && typeof sender === "object"
+    ? toUserSummary(sender._id ? sender : {
+        _id: sender.id,
+        username: sender.name || sender.username,
+        email: sender.email,
+        phone: sender.phone,
+        avatar: sender.avatar,
+        location: sender.location,
+      })
+    : extractId(message.sender)
+
+  return {
+    id: extractId(message._id),
+    booking: extractId(message.booking),
+    sender: senderSummary,
+    text: message.text,
+    createdAt: message.createdAt ?? null,
+    updatedAt: message.updatedAt ?? null,
+  }
+}
+
+async function getBookingMessages(req, res) {
+  const { id } = req.params
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ message: "Invalid booking ID." })
+  }
+
+  try {
+    const booking = await Booking.findById(id)
+    if (!booking) {
+      return res.status(404).json({ message: "Booking not found." })
+    }
+
+    const role = normalizeRole(req.user.role)
+    const customerId = extractId(booking.customer)
+    const providerId = extractId(booking.provider)
+    const userId = extractId(req.user.id || req.user._id)
+    const isParticipant = (role === "customer" && customerId === userId)
+      || (role === "provider" && providerId && providerId === userId)
+    if (!isParticipant) {
+      return res.status(403).json({ message: "Forbidden" })
+    }
+
+    const messages = await BookingMessage.find({ booking: booking._id })
+      .sort({ createdAt: 1, _id: 1 })
+      .populate("sender", "username email phone avatar location")
+
+    return res.status(200).json({
+      messages: messages.map((message) => toMessageResponse(message, message.sender)),
+    })
+  } catch {
+    return res.status(500).json({ message: "Unable to fetch booking messages." })
+  }
+}
+
+async function createBookingMessage(req, res) {
+  const { id } = req.params
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ message: "Invalid booking ID." })
+  }
+
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : ""
+  if (!text) {
+    return res.status(400).json({ message: "Message text is required." })
+  }
+  if (text.length > 1000) {
+    return res.status(400).json({ message: "Message text must be 1000 characters or fewer." })
+  }
+
+  try {
+    const booking = await Booking.findById(id)
+    if (!booking) {
+      return res.status(404).json({ message: "Booking not found." })
+    }
+
+    const role = normalizeRole(req.user.role)
+    const customerId = extractId(booking.customer)
+    const providerId = extractId(booking.provider)
+    const userId = extractId(req.user.id || req.user._id)
+    const isParticipant = (role === "customer" && customerId === userId)
+      || (role === "provider" && providerId && providerId === userId)
+    if (!isParticipant) {
+      return res.status(403).json({ message: "Forbidden" })
+    }
+
+    if (!providerId) {
+      return res.status(400).json({ message: "A provider must be assigned before messages can be sent." })
+    }
+    if (booking.status === "Completed" || booking.status === "Cancelled") {
+      return res.status(400).json({ message: "Messages are closed for completed or cancelled bookings." })
+    }
+
+    const message = await BookingMessage.create({
+      booking: booking._id,
+      sender: req.user.id,
+      text,
+    })
+
+    const messagePayload = toMessageResponse(message, req.user)
+    safeEmitToUser(customerId, "message:new", {
+      bookingId: id,
+      message: messagePayload,
+    })
+    safeEmitToUser(providerId, "message:new", {
+      bookingId: id,
+      message: messagePayload,
+    })
+
+    const recipientId = role === "customer" ? providerId : customerId
+    try {
+      await createAndEmitNotification({
+        userId: recipientId,
+        type: "booking:message",
+        title: "New booking message",
+        message: text,
+        bookingId: id,
+      })
+    } catch (notifyError) {
+      console.error("Failed to send booking message notification:", notifyError?.message || notifyError)
+    }
+
+    return res.status(201).json({
+      message: "Message sent.",
+      chatMessage: messagePayload,
+    })
+  } catch {
+    return res.status(500).json({ message: "Unable to send booking message." })
+  }
+}
+
 export {
   createBooking,
+  createBookingMessage,
   getBookingById,
   getBookingHistory,
+  getBookingMessages,
   listBookings,
   updateBookingStatus,
 }

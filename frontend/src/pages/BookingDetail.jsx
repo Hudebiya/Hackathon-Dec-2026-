@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import api from '../api/axios.js'
 import AdminModal from '../components/AdminModal.jsx'
+import BookingChatPanel from '../components/BookingChatPanel.jsx'
 import UserAvatar from '../components/UserAvatar.jsx'
 import { useToast } from '../components/toast/useToast.js'
 import { useSocket } from '../context/useSocket.js'
@@ -321,6 +322,12 @@ function BookingDetail() {
           )}
         </section>
       </div>
+
+      <BookingChatPanel
+        bookingId={booking.id}
+        providerAssigned={Boolean(booking.provider)}
+        status={booking.status}
+      />
 
       <section className="dashboard-content-card dashboard-glass-card p-5">
         <div className="dashboard-section-heading">
