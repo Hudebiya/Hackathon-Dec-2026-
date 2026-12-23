@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react'
+import { lazy, Suspense, useCallback, useEffect } from 'react'
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import AnimatedBackground from './components/AnimatedBackground.jsx'
 import AdminRoute from './components/AdminRoute.jsx'
@@ -10,35 +10,51 @@ import { useAuth } from './context/useAuth.js'
 import { ToastProvider } from './components/toast/ToastProvider.jsx'
 import { navItems } from './config/brand.js'
 import DashboardLayout from './layouts/DashboardLayout.jsx'
-import Auth from './pages/Auth.jsx'
-import AuthCallback from './pages/AuthCallback.jsx'
-import AdminOverview from './pages/AdminOverview.jsx'
-import AdminBookings from './pages/AdminBookings.jsx'
-import AdminProviders from './pages/AdminProviders.jsx'
-import AdminUsers from './pages/AdminUsers.jsx'
-import BookingDetail from './pages/BookingDetail.jsx'
-import BookingForm from './pages/BookingForm.jsx'
-import Dashboard from './pages/Dashboard.jsx'
-import MyBookings from './pages/MyBookings.jsx'
-import Notifications from './pages/Notifications.jsx'
-import Privacy from './pages/Privacy.jsx'
-import Profile from './pages/Profile.jsx'
-import ProviderApply from './pages/ProviderApply.jsx'
-import ProviderJobs from './pages/ProviderJobs.jsx'
-import Receipt from './pages/Receipt.jsx'
-import Services from './pages/Services.jsx'
-import Terms from './pages/Terms.jsx'
-import Wallet from './pages/Wallet.jsx'
-import { ComingSoonPage } from './pages/DashboardPages.jsx'
-import { DashboardNotFoundPage, NotFoundPage } from './pages/NotFound.jsx'
-import Welcome from './pages/Welcome.jsx'
 import { normalizeRole } from './utils/roles.js'
 import api from './api/axios.js'
+
+const Auth = lazy(() => import('./pages/Auth.jsx'))
+const AuthCallback = lazy(() => import('./pages/AuthCallback.jsx'))
+const AdminOverview = lazy(() => import('./pages/AdminOverview.jsx'))
+const AdminBookings = lazy(() => import('./pages/AdminBookings.jsx'))
+const AdminProviders = lazy(() => import('./pages/AdminProviders.jsx'))
+const AdminUsers = lazy(() => import('./pages/AdminUsers.jsx'))
+const BookingDetail = lazy(() => import('./pages/BookingDetail.jsx'))
+const BookingForm = lazy(() => import('./pages/BookingForm.jsx'))
+const Dashboard = lazy(() => import('./pages/Dashboard.jsx'))
+const MyBookings = lazy(() => import('./pages/MyBookings.jsx'))
+const Notifications = lazy(() => import('./pages/Notifications.jsx'))
+const Privacy = lazy(() => import('./pages/Privacy.jsx'))
+const Profile = lazy(() => import('./pages/Profile.jsx'))
+const ProviderApply = lazy(() => import('./pages/ProviderApply.jsx'))
+const ProviderJobs = lazy(() => import('./pages/ProviderJobs.jsx'))
+const Receipt = lazy(() => import('./pages/Receipt.jsx'))
+const Services = lazy(() => import('./pages/Services.jsx'))
+const Terms = lazy(() => import('./pages/Terms.jsx'))
+const Wallet = lazy(() => import('./pages/Wallet.jsx'))
+const ComingSoonPage = lazy(() => import('./pages/DashboardPages.jsx').then((module) => ({
+  default: module.ComingSoonPage,
+})))
+const DashboardNotFoundPage = lazy(() => import('./pages/NotFound.jsx').then((module) => ({
+  default: module.DashboardNotFoundPage,
+})))
+const NotFoundPage = lazy(() => import('./pages/NotFound.jsx').then((module) => ({
+  default: module.NotFoundPage,
+})))
+const Welcome = lazy(() => import('./pages/Welcome.jsx'))
 
 function RouteLoading() {
   return (
     <main className="grid min-h-screen place-items-center px-6 text-sm text-[var(--text-muted)]" role="status">
       Loading your account…
+    </main>
+  )
+}
+
+function PageLoading() {
+  return (
+    <main className="grid min-h-screen place-items-center px-6 text-sm text-[var(--text-muted)]" role="status">
+      Loading page…
     </main>
   )
 }
@@ -274,7 +290,9 @@ function App() {
       <BrowserRouter>
         <AuthProvider>
           <SocketProvider>
-            <AppRoutes />
+            <Suspense fallback={<PageLoading />}>
+              <AppRoutes />
+            </Suspense>
           </SocketProvider>
         </AuthProvider>
       </BrowserRouter>

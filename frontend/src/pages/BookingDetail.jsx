@@ -14,6 +14,7 @@ import AdminModal from '../components/AdminModal.jsx'
 import BookingChatPanel from '../components/BookingChatPanel.jsx'
 import UserAvatar from '../components/UserAvatar.jsx'
 import { useToast } from '../components/toast/useToast.js'
+import { useAuth } from '../context/useAuth.js'
 import { useSocket } from '../context/useSocket.js'
 import { formatCurrency, formatDateTime, getStatusToneStyle } from '../utils/roles.js'
 import './Admin.css'
@@ -28,6 +29,7 @@ function generateIdempotencyKey() {
 function BookingDetail() {
   const { id } = useParams()
   const toast = useToast()
+  const { user } = useAuth()
   const { lastStatusEvent } = useSocket()
   const [booking, setBooking] = useState(null)
   const [history, setHistory] = useState([])
@@ -109,8 +111,14 @@ function BookingDetail() {
     }
   }, [lastStatusEventAt, lastStatusEventId, id])
 
+  const userId = String(user?.id || user?._id || '')
+  const customerId = booking?.customer && typeof booking.customer === 'object'
+    ? String(booking.customer.id || booking.customer._id || '')
+    : String(booking?.customer || '')
+  const isBookingCustomer = user?.role === 'customer' && customerId === userId
+
   const handlePayWithWallet = async () => {
-    if (!booking || paying) return
+    if (!booking || !isBookingCustomer || paying) return
     setPaying(true)
     setPayError('')
     setNeedsTopup(false)
@@ -183,8 +191,9 @@ function BookingDetail() {
     )
   }
 
-  const canCancel = booking.status === 'Requested' || booking.status === 'Accepted'
-  const canPay = booking.paymentStatus === 'unpaid' && booking.status !== 'Cancelled'
+  const canCancel = (isBookingCustomer || user?.role === 'admin') &&
+    (booking.status === 'Requested' || booking.status === 'Accepted')
+  const canPay = isBookingCustomer && booking.paymentStatus === 'unpaid' && booking.status !== 'Cancelled'
 
   return (
     <div className="dashboard-page admin-page">
@@ -258,7 +267,7 @@ function BookingDetail() {
             )}
           </dl>
 
-          {payError && (
+          {isBookingCustomer && payError && (
             <div className="admin-feedback admin-feedback-error" role="alert">
               <span>{payError}</span>
               {needsTopup && (
