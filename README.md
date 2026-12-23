@@ -4,6 +4,13 @@ Built for **FemHack 2026**, **Sahulat** is a role-based service booking platform
 
 See [docs/architecture.md](docs/architecture.md) for system and sequence diagrams, and [docs/Sahulat.postman_collection.json](docs/Sahulat.postman_collection.json) for the Postman API collection.
 
+## Try the Demo
+
+1. Sign in as a customer and create a service booking.
+2. In an incognito window, sign in as the verified provider and accept the matching request.
+3. Use the booking chat, then advance the booking status from the provider account.
+4. Sign in as the customer again and pay from the booking page using the simulated wallet. Top up the wallet first if needed.
+
 ---
 
 ## Tech Stack
@@ -11,7 +18,7 @@ See [docs/architecture.md](docs/architecture.md) for system and sequence diagram
 - **Frontend**: React 19, Vite 8, React Router 7, Tailwind CSS 4, Axios, Socket.IO Client, Lucide React
 - **Backend**: Node.js (ESM), Express 5, Mongoose 9 (MongoDB Atlas), JSON Web Tokens (`jsonwebtoken`), `bcryptjs`, Passport (`passport-google-oauth20`), Helmet, Multer, Socket.IO 4
 - **Media & Document Storage**: ImageKit (`@imagekit/nodejs`) — used for user avatars and provider verification documents instead of Cloudinary
-- **Testing**: Built-in Node test runner (`node --test` / `node:test`)
+- **Testing**: Built-in Node test runner for the backend; Vitest and React Testing Library for the frontend
 
 ---
 
@@ -47,11 +54,19 @@ npm install
 npm run dev
 ```
 
+Run frontend tests once (Vitest, no watch mode):
+
+```cmd
+npm test
+```
+
 Build for production:
 
 ```cmd
 npm run build
 ```
+
+Page components are loaded on demand with `React.lazy` and `Suspense` for route-level code splitting.
 
 ---
 
@@ -137,10 +152,12 @@ Base path: `/api` (protected routes accept `Authorization: Bearer <token>` or th
 | `GET` | `/api/bookings/:id` | `customer` (owner), `provider` (assigned), `admin` | Get booking details |
 | `PATCH` | `/api/bookings/:id/status` | `customer`, `provider`, `admin` | Transition booking status and record `BookingStatusHistory` |
 | `GET` | `/api/bookings/:id/history` | `customer` (owner), `provider` (assigned), `admin` | Get append-only booking status history |
+| `GET` | `/api/bookings/:id/messages` | `customer` (owner), `provider` (assigned) | Read booking chat messages |
+| `POST` | `/api/bookings/:id/messages` | `customer` (owner), `provider` (assigned) | Send a booking chat message (up to 1,000 characters) |
 | `POST` | `/api/bookings/:id/pay` | `customer` (owner) | Pay for booking from simulated wallet (requires `Idempotency-Key` header) |
 | `GET` | `/api/bookings/:id/receipt` | `customer` (owner), `admin` | Fetch payment receipt (`RCP-YYYY-NNNN`) for a paid booking |
 | `GET` | `/api/wallet` | Authenticated | Get simulated wallet balance and recent payments |
-| `POST` | `/api/wallet/topup` | Authenticated | Add simulated PKR funds to wallet (max 50,000 per request) |
+| `POST` | `/api/wallet/topup` | Authenticated | Add simulated PKR funds to wallet (max 50,000 per request; requires `Idempotency-Key`) |
 | `GET` | `/api/notifications` | Authenticated | List paginated notifications and unread count |
 | `GET` | `/api/notifications/unread-count` | Authenticated | Get unread notification count |
 | `PATCH` | `/api/notifications/read-all` | Authenticated | Mark all user notifications as read |
@@ -171,6 +188,7 @@ Base path: `/api` (protected routes accept `Authorization: Bearer <token>` or th
 | --- | --- | --- | --- |
 | `booking:new` | Server → Client | `user:<providerUserId>` | Emitted when a booking is created, to verified providers matching `category` and `area` (`{ booking }`) |
 | `booking:status` | Server → Client | `user:<customerId>`, `user:<providerId>` | Emitted when a booking transitions status (`{ bookingId, trackingNumber, previousStatus, status, booking }`) |
+| `message:new` | Server → Client | `user:<customerId>`, `user:<providerId>` | Emitted to both booking participants when a chat message is sent (`{ bookingId, message }`) |
 | `notification:new` | Server → Client | `user:<userId>` | Emitted when a `Notification` document is created (`{ notification }`) |
 
 ---
@@ -178,8 +196,10 @@ Base path: `/api` (protected routes accept `Authorization: Bearer <token>` or th
 ## Key Domain Workflows
 
 - **Booking Lifecycle & Statuses**: Valid statuses are `Requested`, `Accepted`, `On the way`, `In Progress`, `Completed`, and `Cancelled`. Verified providers matching the booking's `category` and `area` can accept an unassigned `Requested` booking and advance it sequentially (`Accepted → On the way → In Progress → Completed`). Customers (owners) and admins may cancel only from `Requested` or `Accepted`. Every transition appends an immutable entry to `BookingStatusHistory`.
-- **Wallet Idempotency (`Idempotency-Key`)**: `POST /api/bookings/:id/pay` requires an `Idempotency-Key` request header. `Payment` enforces a unique compound index `{ customer: 1, idempotencyKey: 1 }`. Reusing the same key for the same booking returns the original outcome (`200`) without debiting `walletBalance` twice; reusing the same key for a different booking returns `409`.
-- **Admin Invite Code Signup**: `POST /api/auth/register` normally constrains roles to `ALLOWED_SIGNUP_ROLES` (`customer`, `provider`, falling back to `customer` for disallowed values). Registering with `role: "admin"` requires `inviteCode` to match `process.env.ADMIN_INVITE_CODE` (otherwise returns `403`).
+- **Booking Chat**: The booking customer and assigned provider can read and exchange messages through `GET` and `POST /api/bookings/:id/messages`; unrelated users and admins cannot access the chat. The `message:new` event is sent to both participants. Chat history remains readable after a booking closes, but sending is disabled once its status is `Completed` or `Cancelled`, when the frontend shows the chat as read-only.
+- **Wallet Idempotency (`Idempotency-Key`)**: `POST /api/wallet/topup` requires an `Idempotency-Key` request header. `WalletTopup` enforces a unique compound index `{ user: 1, idempotencyKey: 1 }`; retrying with the same key for the same user returns the recorded top-up amount and balance without crediting the wallet again. Use a new key for each new top-up. `POST /api/bookings/:id/pay` also requires the header and uses a unique `{ customer: 1, idempotencyKey: 1 }` payment index. Reusing the same key for the same booking does not debit `walletBalance` twice; reusing it for another booking returns `409`. Payment retries return the recorded result (`200`); an initial insufficient-balance attempt returns `402`.
+- **MongoDB Transactions**: Booking status changes, wallet top-ups, and booking payments run in MongoDB transactions. Use a transaction-capable MongoDB deployment (a replica set is required; standalone deployments are unsupported).
+- **Admin Invite Code Signup**: `POST /api/auth/register` normally constrains roles to `ALLOWED_SIGNUP_ROLES` (`customer`, `provider`, falling back to `customer` for disallowed values). When `role: "admin"` is requested, a missing or empty `inviteCode` falls back to the customer role. A non-empty code that does not match `ADMIN_INVITE_CODE` returns `403`; a valid code creates an admin account.
 - **Provider Verification Flow**: Providers apply via `POST /api/providers/apply` with categories (`home`, `health`), service areas, bio, and up to 3 documents (PDF/JPG/PNG, max 2 MB each uploaded to ImageKit). Applications start as `pending` until an admin calls `PATCH /api/admin/providers/:id/verify` (`verified`) or `PATCH /api/admin/providers/:id/reject` (`rejected` with `reason`). Only `verified` providers appear publicly or can view/accept open requests.
 
 ---
