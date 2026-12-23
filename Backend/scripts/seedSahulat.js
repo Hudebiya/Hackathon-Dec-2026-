@@ -168,7 +168,7 @@ async function seedSahulat() {
       $set: {
         user: providerRes.user._id,
         categories: ["home", "health"],
-        areas: ["Gulberg", "DHA", "Model Town", "Johar Town"],
+        areas: ["Gulberg", "DHA", "Model Town", "Johar Town", "Bahria Town", "Clifton", "F-7", "G-11"],
         bio: "Verified Sahulat multi-service specialist.",
         status: "verified",
         rejectReason: "",
